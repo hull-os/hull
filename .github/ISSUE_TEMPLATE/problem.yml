@@ -1,0 +1,16 @@
+name: Report a problem
+description: Something in Hull did not work.
+labels: ["problem"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: generation
+    attributes:
+      label: Generation
+      description: The system generation you were on, if you know it.

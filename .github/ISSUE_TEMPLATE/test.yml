@@ -1,0 +1,22 @@
+name: Ask to test it
+description: Ask to try Hull's early release.
+title: "Test request: "
+labels: ["test request"]
+body:
+  - type: textarea
+    id: use
+    attributes:
+      label: What would you use it for?
+      description: The kind of work you would want agents doing in it.
+    validations:
+      required: true
+  - type: textarea
+    id: machine
+    attributes:
+      label: What would you run it on?
+      description: A spare machine, a virtual machine, your main computer… and roughly what hardware.
+  - type: input
+    id: harness
+    attributes:
+      label: Which agent harnesses do you use?
+      placeholder: Claude Code, Codex, …
