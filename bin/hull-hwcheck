@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""hull-hwcheck — what this machine has, and the best local model it runs well (read only).
+
+  hull-hwcheck           a plain-language summary
+  hull-hwcheck --json    {hardware, recommendation, voice}: RAM, CPU cores, GPU and its memory, free disk where models
+                           go, whether this is a VM; the recommended Ollama model and why, what the next one up would
+                           need, whether voice models fit. First-boot onboarding shows it and downloads the model.
+
+Inside a VM it sees the VM's memory and virtual CPUs, usually no GPU Ollama can use: the advice then says what a bigger
+model needs (more memory or cores for the VM). A machine too small for any useful model is steered to a cloud login.
+
+tier: read
+see: docs/iso.md → Hardware check and models
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_hwcheck as hc  # noqa: E402
+
+
+def main():
+    r = hc.check(os.environ.get("OLLAMA_MODELS", "/var/lib/ollama"))
+    if "--json" in sys.argv[1:]:
+        print(json.dumps(r, indent=2))
+        return
+    h, rec = r["hardware"], r["recommendation"]
+    print(f"Memory {h['ram_gb']} GB, {h['cores']} CPU cores, " + (f"{h['gpu']}" + (f" ({h['vram_gb']} GB)" if h["vram_gb"] else "") if h["gpu"] else "no graphics card found")
+          + (f", running in a virtual machine ({h['virt']})" if h["virtual"] else "") + f", {h['disk_free_gb']} GB free disk.")
+    if rec["model"]:
+        print(f"Best local model: {rec['model']} ({rec['size_gb']} GB download): {rec['why']}.")
+    else:
+        print(f"No local model: {rec['why']}. Better: {rec['advice']}.")
+    if rec["upgrade"]:
+        print(rec["upgrade"]["needs"] + ".")
+    print("Voice models: " + ("fit." if r["voice"] else "won't fit here."))
+
+
+if __name__ == "__main__":
+    main()

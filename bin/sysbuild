@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""sysbuild — ask the system service to build, upgrade, roll back or clean up; see its queue and results.
+  sysbuild request [--why TEXT] [--task REF]... [--completes|--then-check] [--wait]
+                                                                          build + switch what is committed now
+  sysbuild bump ui|tokens [--sha SHA] [--only APP,…] [--dry-run] [--task REF]... [--wait]
+                                                                          move the apps to a library commit (pin, lockfile,
+                                                                          commit, push each app), then one build
+  sysbuild upgrade [--wait]                                               the NixOS upgrade system-updates found (exactly
+                                                                          that release; checks, rollback; then the channel
+                                                                          moves to it). Settings → System or the weekly ask
+  sysbuild update [--channel stable|testing] [--tag hull-X.Y.Z] [--wait]
+                                                                          the release image only: merge the channel's
+                                                                          signed release into ~/system, build, check;
+                                                                          back to where it was if anything fails; a
+                                                                          conflict is aborted, nothing changes
+  sysbuild changes [--channel stable|testing] [--tag hull-X.Y.Z]       what that update would bring (commits, files,
+                                                                          the changelog); fetches, applies nothing
+  sysbuild rollback [GENERATION] [--wait]                                 switch to another generation (default: the
+                                                                          previous one); the channel follows it
+  sysbuild cleanup [--dry-run] [--wait]                                   old generations + store GC by the rule
+  sysbuild status | log [N] [--json] | job ID [--wait]                    the queue, finished jobs, one job
+  sysbuild generations [--json]                                           the system versions kept (for rollback), each
+                                                                          with the tasks built into it
+  sysbuild diff A [B] [--json]                                            between two system versions (B: the running
+                                                                          one): the tasks built in, the commits per repo
+  sysbuild settings [downloads N] [notify-upgrades on|off]                show or change the service's settings
+                                                                          (Settings → System): parallel downloads per
+                                                                          build (1–32, default 8), the upgrade notification
+  sysbuild check [--json]                                                 run the health checks now (disk space, the
+                                                                          NTFS drive, failed services, drive health, the
+                                                                          system map) and show them: Settings → Health
+  sysbuild restart-apps                                                   restart the open apps a build changed (the bar's
+                                                                          "System updated" click); says if a log out is needed
+
+A request names what to do, never a command: the service decides what runs (docs/system-service.md). Commit first:
+builds take what is committed on main. --task ties the build to planner tasks (their status follows the build);
+--completes says this build finishes them (they're checked off only if it succeeds). Run from inside the repo you
+changed (it records the repo and commit). Claude sessions are recorded as "claude"; set SYSBUILD_BY to override.
+tier: apply
+tier read: status, log, job, generations, diff, check, changes
+tier do: cleanup, restart-apps, settings
+touches: network
+see: docs/system-service.md
+card request, bump, upgrade, update, rollback, cleanup: build
+card generations: generations
+card check: checks
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+SOCKET = os.environ.get("SYSBUILD_SOCKET", "/run/sysbuild/sysbuild.sock")
+
+
+def call(msg: dict, retry_for: float = 0, timeout: float = 15) -> dict:
+    deadline = time.time() + retry_for
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(SOCKET)
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            if time.time() >= deadline:
+                sys.exit(f"sysbuild: the service isn't running ({SOCKET}); see docs/system-service.md")
+            time.sleep(1)  # it restarts itself after switching to a new version of its own code
+    s.sendall((json.dumps(msg) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    try:
+        return json.loads(data)
+    except ValueError:
+        sys.exit("sysbuild: no answer from the service")
+
+
+def git(*args) -> str | None:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+
+
+def who() -> str:
+    if os.environ.get("SYSBUILD_BY"):
+        return os.environ["SYSBUILD_BY"]
+    return "claude" if os.environ.get("CLAUDECODE") else "owner"
+
+
+def when(t) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(t)) if t else "-"
+
+
+def line(job: dict) -> str:
+    reasons = "; ".join(r["why"] for r in job["requests"] if r.get("why")) or "-"
+    state = job["state"]
+    if state == "running" and job.get("step"):
+        state = job["step"] + (f" ({job['detail']})" if job.get("detail") else "")
+    result = " ".join((job.get("result") or "").split())  # one line per job, however long the result
+    tail = f"  → {result[:300]}" if result else ""
+    return f"{job['id']}  {job['kind']:<8} {state:<22} {when(job.get('created'))}  {len(job['requests'])} req  {reasons}{tail}"
+
+
+def wait(job_id: str) -> int:
+    seen = None
+    while True:
+        r = call({"op": "job", "id": job_id}, retry_for=60)
+        if not r.get("ok"):
+            print(f"sysbuild: {r.get('error')}", file=sys.stderr)
+            return 1
+        job = r["job"]
+        cur = (job["state"], job.get("step"), job.get("detail"))
+        if cur != seen:
+            seen = cur
+            print(line(job), flush=True)
+        if job["state"] in ("done", "failed"):
+            return 0 if job["state"] == "done" else 1
+        time.sleep(1)
+
+
+# ---- bump: move the apps to one commit of a shared library (what ui-bump did; docs/ui-library.md)
+
+HOME = os.path.expanduser("~")
+# name, repo, package manager (the Nix package's hash is fixed by the build itself)
+APPS = [("calendar", f"{HOME}/src/personal-calendar", "npm"), ("harness", f"{HOME}/GitHub/application-harness", "npm"),
+        ("settings", f"{HOME}/src/settings", "npm"), ("browse", f"{HOME}/src/browse", "npm"),
+        ("assistant", f"{HOME}/src/assistant", "npm")]
+LIBS = {"ui": ("@chris/ui", f"{HOME}/src/ui", "ui", 7), "tokens": ("@chris/tokens", f"{HOME}/src/design-system", "design-system", 40)}
+
+
+def pin_of(app_dir: str, repo: str) -> str | None:
+    import re
+    try:
+        m = re.search(rf"Kysetopher/{repo}/archive/([0-9a-f]+)", open(f"{app_dir}/package.json").read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def run(cmd: list[str], cwd: str, timeout=600) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
+def bump(a) -> tuple[list[dict], str]:
+    """Pin each app to the library commit; commit (and push unless --no-push). Returns (apps moved, short sha); each
+    moved app is {app, repo, commit}. Progress goes to stderr when --json (stdout is the result)."""
+    say = (lambda *x, **k: print(*x, file=sys.stderr, **k)) if a.json else print
+    lib, lib_dir, repo, shalen = LIBS[a.target]
+    subprocess.run(["git", "-C", lib_dir, "fetch", "-q", "origin"], capture_output=True)
+    if a.pin_only and not a.sha:
+        a.sha = "origin/main"  # the service follows what is pushed (apps download the library from GitHub)
+    if not a.sha and git("-C", lib_dir, "rev-list", "--count", "origin/main..HEAD") not in ("0", None):
+        sys.exit(f"sysbuild bump: {lib_dir} has commits that aren't pushed; push first (apps download it from GitHub)")
+    sha = git("-C", lib_dir, "rev-parse", f"--short={shalen}", a.sha or "HEAD")
+    if not sha:
+        sys.exit(f"sysbuild bump: unknown commit {a.sha}")
+    url = f"https://github.com/Kysetopher/{repo}/archive/{sha}.tar.gz"
+    subject = git("-C", lib_dir, "log", "-1", "--format=%s", sha) or ""
+    say(f"{lib} → {sha}  ({subject[:70]})")
+    only = set(a.only.split(",")) if a.only else None
+    moved = []
+    for name, d, pm in APPS:
+        if only and name not in only:
+            continue
+        cur = pin_of(d, repo)
+        if cur is None:
+            continue  # this app doesn't use the library
+        if cur == sha:
+            say(f"  {name}: already on {sha}")
+            continue
+        if a.dry_run:
+            say(f"  {name}: {cur} → {sha} (would pin, commit, push)")
+            continue
+        say(f"  {name}: {cur} → {sha}", flush=True)
+        # --prefer-offline + short fetch limits: the library tarball is often in npm's cache already (all four apps
+        # are npm since 2026-12-13)
+        r = run(["nix-shell", "-p", "nodejs", "--run", f"npm install --ignore-scripts --no-audit --no-fund "
+                 f"--prefer-offline --fetch-timeout=20000 --fetch-retries=1 '{url}'"], d)
+        files = ["package.json", "package-lock.json"]
+        if r.returncode != 0 or pin_of(d, repo) != sha:
+            sys.exit(f"sysbuild bump: {name}: {pm} didn't pin it ({(r.stderr or r.stdout).strip()[-300:]})")
+        msg = f"chore: bump {lib} to {sha[:7]}" + "".join(f"\n\nPlanner: {t}" for t in a.task[:1]) + \
+              "".join(f"\nPlanner: {t}" for t in a.task[1:])
+        # no hooks at all: the apps' own (husky + Prettier in browse) need their dev tools and even `sh` on PATH, which
+        # the service doesn't have, and --no-verify still runs prepare-commit-msg / post-commit (browse's failed
+        # there, 2026-12-14); this commit is only the pin in package.json and the lockfile
+        if run(["git", "add", *files], d).returncode or run(["git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-verify", "-m", msg, "--", *files], d).returncode:
+            sys.exit(f"sysbuild bump: {name}: commit failed")
+        pushed = not a.no_push and run(["git", "push", "-q"], d, timeout=120).returncode == 0
+        say(f"    committed{' and pushed' if pushed else ' (not pushed)'}")
+        moved.append({"app": name, "repo": d, "commit": git("-C", d, "rev-parse", "HEAD"), "from": cur})
+    return moved, sha
+
+
+VERSIONS = "/var/lib/sysbuild/generations.json"  # what each system version contains (sysbuildd)
+REPOS = {"system": f"{HOME}/system", "calendar": f"{HOME}/src/personal-calendar", "harness": f"{HOME}/GitHub/application-harness",
+         "settings": f"{HOME}/src/settings", "browse": f"{HOME}/src/browse"}
+
+
+def versions() -> dict[str, dict]:
+    try:
+        with open(VERSIONS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def task_titles() -> dict[str, str]:
+    r = subprocess.run([f"{HOME}/.local/bin/planner", "ls", "--all", "--json"], capture_output=True, text=True, timeout=90)
+    try:
+        return {t["id"]: t["title"] for t in json.loads(r.stdout)}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def diff(a) -> int:
+    """Between two system versions: the builds, the tasks built in, the commits per repo (for regression tracing)."""
+    vs = versions()
+    cur = next((g["number"] for g in generations() if g["current"]), None)
+    lo, hi = a.a, a.b or cur
+    if str(lo) not in vs or str(hi) not in vs:
+        known = sorted(int(k) for k in vs)
+        sys.exit(f"sysbuild diff: no record of {lo if str(lo) not in vs else hi} (versions recorded: "
+                 f"{', '.join(map(str, known[-15:])) or 'none yet'}; recording started 2026-12-13)")
+    titles = task_titles()
+    between = [vs[k] | {"number": int(k)} for k in sorted(vs, key=int) if lo < int(k) <= hi]
+    tasks = []
+    for v in between:
+        for t in v["tasks"]:
+            if t not in tasks:
+                tasks.append(t)
+    ma, mb = vs[str(lo)]["manifest"], vs[str(hi)]["manifest"]
+    commits = {}
+    for key, repo in REPOS.items():
+        x = ma["system"] if key == "system" else (ma["apps"] or {}).get(key)
+        y = mb["system"] if key == "system" else (mb["apps"] or {}).get(key)
+        if x and y and x != y and os.path.isdir(repo):
+            r = subprocess.run(["git", "-C", repo, "log", "--format=%h %s", f"{x}..{y}"], capture_output=True, text=True)
+            commits[key] = [l for l in r.stdout.splitlines() if l]
+    pins = {app: (ma.get("pins", {}).get(app), p) for app, p in mb.get("pins", {}).items() if ma.get("pins", {}).get(app) != p}
+    out = {"from": lo, "to": hi, "versions": [{"number": v["number"], "jobs": v["jobs"]} for v in between],
+           "tasks": [{"id": t, "title": titles.get(t, "?")} for t in tasks], "commits": commits, "pins": pins}
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print(f"system versions {lo} → {hi}: {len(between)} build(s)")
+    for v in between:
+        print(f"  {v['number']}: " + "; ".join(j["why"] or j["kind"] for j in v["jobs"]))
+    print("tasks built in:" if tasks else "tasks built in: none recorded")
+    for t in out["tasks"]:
+        print(f"  {t['id'][:8]}  {t['title']}")
+    for key, cs in commits.items():
+        print(f"{key} ({len(cs)} commit(s)):")
+        for c in cs[:30]:
+            print(f"  {c}")
+    for app, (x, y) in pins.items():
+        print(f"{app} library pins: {x} → {y}")
+    return 0
+
+
+def generations() -> list[dict]:
+    """The system generations kept, newest first: number, date, NixOS version, current / booted."""
+    d = "/nix/var/nix/profiles"
+    cur, boot = os.path.realpath("/run/current-system"), os.path.realpath("/run/booted-system")
+    out = []
+    for name in os.listdir(d):
+        m = __import__("re").fullmatch(r"system-(\d+)-link", name)
+        if not m:
+            continue
+        p = os.path.join(d, name)
+        real = os.path.realpath(p)
+        try:
+            with open(os.path.join(real, "nixos-version")) as f:
+                version = f.read().strip()
+        except OSError:
+            version = "?"
+        out.append({"number": int(m.group(1)), "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.lstat(p).st_mtime)),
+                    "version": version, "current": real == cur, "booted": real == boot})
+    vs = versions()
+    if any(vs.get(str(g["number"]), {}).get("tasks") for g in out):
+        titles = task_titles()
+        for g in out:
+            v = vs.get(str(g["number"]), {})
+            g["tasks"] = [{"id": t, "title": titles.get(t, "?")} for t in v.get("tasks", [])]
+            g["manifest"] = v.get("manifest")
+    return sorted(out, key=lambda g: -g["number"])
+
+
+def task_id(ref: str) -> str:
+    """A planner task's full id from any ref the planner takes (id, prefix, title); fails early if it isn't one."""
+    r = subprocess.run([f"{HOME}/.local/bin/planner", "show", ref, "--json"], capture_output=True, text=True, timeout=90)
+    try:
+        d = json.loads(r.stdout)
+        return (d.get("task") or d)["id"]
+    except (ValueError, KeyError, TypeError):
+        sys.exit(f"sysbuild: no planner task {ref!r} ({(r.stderr or r.stdout).strip()[:200]})")
+
+
+def restart_apps() -> int:
+    """Restart the running apps the last builds changed, with the arguments they were started with, then clear them."""
+    r = call({"op": "status"})
+    pending = r.get("pending") or {}
+    for app in pending.get("apps", []):
+        pids = subprocess.run(["pgrep", "-x", app["comm"]], capture_output=True, text=True).stdout.split()
+        for pid in pids:
+            try:
+                os.kill(int(pid), 15)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for _ in range(50):  # up to 5 s to close
+            if not subprocess.run(["pgrep", "-x", app["comm"]], capture_output=True).stdout:
+                break
+            time.sleep(0.1)
+        cmd = " ".join([app["launch"], *app.get("args", [])]).replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run(["hyprctl", "dispatch", f'hl.dsp.exec_cmd("{cmd}")'], capture_output=True)
+        print(f"{app['name']}: restarted" if pids else f"{app['name']}: was closed; it opens new next time")
+    if not pending.get("apps"):
+        print("no apps waiting")
+    call({"op": "clear", "what": "apps"})
+    if pending.get("needs"):
+        print(f"also: {pending['needs']} to finish (the bar opens the power menu)")
+    return 0
+
+
+def changes(channel: str, tag: str | None) -> int:
+    """What `sysbuild update` would bring, read from the release repo (a fetch; nothing is applied)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "nixos", "pkgs", "sysbuild"))
+    import updates
+    repo = os.environ.get("SYSBUILD_REPO", os.path.join(HOME, "system"))
+
+    def g(*args):
+        p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+    try:
+        updates.fetch(g)
+        t = updates.resolve(g, channel, tag)
+        if updates.state(g, t) == "current":
+            print(f"already on {t.replace('hull-', 'hull ')}; nothing to update")
+            return 0
+        s = updates.summary(g, t)
+    except updates.UpdateError as e:
+        print(f"sysbuild changes: {e}", file=sys.stderr)
+        return 1
+    print(f"update to {t.replace('hull-', 'hull ')} ({len(s['commits'])} commit{'s' if len(s['commits']) != 1 else ''})")
+    if s["message"]:
+        print("\n" + s["message"])
+    if s["changelog"]:
+        print("\nchangelog:\n" + s["changelog"])
+    if s["stat"]:
+        print("\n" + s["stat"])
+    if s["touches_local"]:
+        print("\nnote: this release changes " + ", ".join(s["touches_local"]) + " (your local layer): expect a conflict")
+    print("\nsysbuild update applies it (checks, and back to where it was if anything fails)")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="sysbuild", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def jobopts(sp, tasks=True):
+        sp.add_argument("--why", default="")
+        sp.add_argument("--wait", action="store_true", help="follow the job until it finishes")
+        if tasks:
+            sp.add_argument("--task", action="append", default=[], metavar="REF", help="planner task (repeatable)")
+            sp.add_argument("--completes", action="store_true", help="this build finishes the --task tasks")
+            sp.add_argument("--then-check", action="store_true",
+                            help="after a good build the --task tasks wait for the owner to check them ('user check')")
+
+    jobopts(sub.add_parser("request"))
+    sp = sub.add_parser("bump")
+    sp.add_argument("target", choices=["ui", "tokens"])
+    sp.add_argument("--sha")
+    sp.add_argument("--only", help="apps, comma separated: calendar, harness, settings, browse, assistant")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--pin-only", action="store_true", help="pin and commit, don't ask for a build (the service uses it)")
+    sp.add_argument("--no-push", action="store_true", help="leave the pin commits unpushed")
+    sp.add_argument("--json", action="store_true", help="print the result as JSON (with --pin-only)")
+    jobopts(sp)
+    sp = sub.add_parser("upgrade")
+    sp.add_argument("--revision", help=argparse.SUPPRESS)  # tests: a given nixpkgs revision (the running one)
+    jobopts(sp, tasks=False)
+    for name in ("update", "changes"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--channel", choices=("stable", "testing"), default="stable")
+        sp.add_argument("--tag", help="a release tag (hull-X.Y.Z) instead of the channel's newest")
+        if name == "update":
+            jobopts(sp, tasks=False)
+    sp = sub.add_parser("rollback")
+    sp.add_argument("generation", nargs="?", type=int)
+    jobopts(sp, tasks=False)
+    sp = sub.add_parser("cleanup")
+    sp.add_argument("--dry-run", action="store_true")
+    jobopts(sp, tasks=False)
+    sub.add_parser("status")
+    sp = sub.add_parser("log")
+    sp.add_argument("n", nargs="?", type=int, default=10)
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("generations")
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("diff")
+    sp.add_argument("a", type=int)
+    sp.add_argument("b", type=int, nargs="?")
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("settings")
+    sp.add_argument("pairs", nargs="*", help="downloads N | notify-upgrades on|off")
+    sub.add_parser("restart-apps")
+    sp = sub.add_parser("check")
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("job")
+    sp.add_argument("id")
+    sp.add_argument("--wait", action="store_true")
+    a = p.parse_args()
+
+    if a.cmd == "status":
+        r = call({"op": "status"})
+        if r.get("running"):
+            print("running: " + line(r["running"]))
+        for j in r.get("queued", []):
+            print("queued:  " + line(j))
+        if not r.get("running") and not r.get("queued"):
+            print("idle" + (f"; last: {line(r['last'])}" if r.get("last") else ""))
+        return 0
+    if a.cmd == "settings":
+        change = {}
+        pairs = list(a.pairs)
+        while pairs:
+            key = pairs.pop(0)
+            if not pairs:
+                p.error(f"settings: {key} needs a value")
+            val = pairs.pop(0)
+            if key == "downloads" and val.isdigit():
+                change["downloads"] = int(val)
+            elif key == "notify-upgrades" and val in ("on", "off"):
+                change["notify_upgrades"] = val == "on"
+            else:
+                p.error(f"settings: unknown {key} {val} (downloads 1–32, notify-upgrades on|off)")
+        r = call({"op": "settings", "set": change} if change else {"op": "status"})
+        if not r.get("ok"):
+            print(f"sysbuild: {r.get('error')}", file=sys.stderr)
+            return 2
+        st = r.get("settings") or {}
+        print(f"downloads: {st.get('downloads', '?')} at once (per build)")
+        print(f"notify-upgrades: {'on' if st.get('notify_upgrades', True) else 'off'}")
+        return 0
+    if a.cmd == "check":
+        r = call({"op": "check"}, timeout=330)
+        if not r.get("ok"):
+            print(f"sysbuild: {r.get('error')}", file=sys.stderr)
+            return 2
+        health = {k: v for k, v in r["watch"].items() if k not in ("versions", "versions-full")}
+        if a.json:
+            print(json.dumps(health, indent=2))
+        else:
+            for v in health.values():
+                print(f"{'ok     ' if v['ok'] else 'PROBLEM'}  {v['label']}: {v['detail']}")
+        return 0 if all(v["ok"] for v in health.values()) else 1
+    if a.cmd == "restart-apps":
+        return restart_apps()
+    if a.cmd == "diff":
+        return diff(a)
+    if a.cmd == "generations":
+        gens = generations()
+        if a.json:
+            print(json.dumps(gens))
+        for g in [] if a.json else gens:
+            marks = ", ".join(m for m in ("current" if g["current"] else "", "booted" if g["booted"] else "") if m)
+            print(f"{g['number']:>4}  {g['date']}  NixOS {g['version']}" + (f"  ({marks})" if marks else ""))
+            for t in g.get("tasks", []):
+                print(f"        task {t['id'][:8]}  {t['title']}")
+        return 0
+    if a.cmd == "log":
+        r = call({"op": "log", "n": a.n})
+        if a.json:
+            print(json.dumps(r.get("jobs", [])))
+            return 0
+        for j in r.get("jobs", []):
+            print(line(j))
+        return 0
+    if a.cmd == "job":
+        if a.wait:
+            return wait(a.id)
+        r = call({"op": "job", "id": a.id})
+        print(json.dumps(r.get("job"), indent=2) if r.get("ok") else f"sysbuild: {r.get('error')}")
+        return 0 if r.get("ok") else 1
+
+    if a.cmd == "bump" and (a.pin_only or a.dry_run):
+        # the pinning itself (the service runs this as the owner), or a look at what would move
+        moved, sha = bump(a)
+        if a.json:
+            print(json.dumps({"lib": LIBS[a.target][0], "sha": sha, "moved": moved}))
+        elif a.dry_run:
+            print("dry run: nothing changed")
+        return 0
+    if a.cmd == "changes":
+        return changes(a.channel, a.tag)
+    req: dict = {"kind": "build" if a.cmd == "request" else a.cmd, "why": a.why, "by": who()}
+    if a.cmd == "request":
+        top = git("rev-parse", "--show-toplevel")
+        if top:
+            req["repo"] = top
+            head = git("-C", top, "rev-parse", "HEAD")
+            if head:
+                req["commit"] = head
+            if git("-C", top, "status", "--porcelain", "--untracked-files=no"):
+                print(f"sysbuild: note: {top} has uncommitted changes; builds take only what is committed", file=sys.stderr)
+    if a.cmd in ("request", "bump"):
+        if a.completes and a.then_check:
+            p.error("--completes or --then-check, not both")
+        req["tasks"] = [{"id": task_id(t), "completes": a.completes, "check": a.then_check} for t in a.task]
+        if a.completes and not a.task:
+            p.error("--completes needs --task")
+    if a.cmd == "bump":
+        # one queued job: the service pins the apps (as the owner), builds, pushes the pins if it worked and reverts
+        # them if not, like the automatic follow-the-library step
+        req["target"] = a.target
+        if a.sha:
+            req["sha"] = a.sha
+        if a.only:
+            req["apps"] = [x.strip() for x in a.only.split(",") if x.strip()]
+        req["why"] = a.why or f"bump {LIBS[a.target][0]} ({a.only or 'all apps'})"
+    if a.cmd == "upgrade":
+        try:
+            with open(os.path.join(HOME, ".cache", "system-updates.json")) as f:
+                ch = json.load(f).get("channel", {})
+        except (OSError, ValueError):
+            sys.exit("sysbuild upgrade: no version check yet; run system-updates first")
+        rev = a.revision or ch.get("latest_revision")
+        if not rev:
+            sys.exit("sysbuild upgrade: the last version check didn't reach the channel; run system-updates again")
+        if not a.revision and rev == ch.get("installed_revision"):
+            print(f"already on the latest release ({ch.get('installed')})")
+            return 0
+        print(f"upgrade: {ch.get('installed', '?')} → {ch.get('latest', '?') if not a.revision else rev[:12]}")
+        req["sha"] = rev
+    if a.cmd == "update":
+        req["channel"] = a.channel
+        if a.tag:
+            req["tag"] = a.tag
+        req["why"] = a.why or f"update to the {a.tag or a.channel + ' channel'}"
+    if a.cmd == "rollback" and a.generation:
+        req["generation"] = a.generation
+    if a.cmd == "cleanup" and a.dry_run:
+        req["dry_run"] = True
+
+    r = call({"op": "submit", "request": req})
+    if not r.get("ok"):
+        print(f"sysbuild: {r.get('error')}", file=sys.stderr)
+        return 2
+    print(f"job {r['job']}" + (" (joined the queued build)" if r["merged"] else f" queued, position {r['position']}"))
+    return wait(r["job"]) if a.wait else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,27 @@
+# browser — the agentic browser: a visible Chrome with its own signed-in profile, driven through page summaries and
+# refs (docs/claude.md → Skills and tools for Claude). Every tool the server offers, with its tier and what it touches
+# (docs/system-map.md → MCP servers). `ui-map --check` asks the server for its tool list and fails on a tool missing
+# here, or listed here but no longer offered.
+
+[server]
+command = ["node", "~/GitHub/agentic-browser/tools/server.mjs"]
+see = "docs/claude.md → Skills and tools for Claude"
+
+[tools]
+browser_state       = { tier = "read" }
+browser_fields      = { tier = "read" }
+browser_actions     = { tier = "read" }
+browser_recipe      = { tier = "read" }
+browser_scroll      = { tier = "read" }
+browser_wait        = { tier = "read" }
+browser_screenshot  = { tier = "read", touches = ["screen"] }
+# opening a page asks a site for it (the URL leaves the machine); the profile is signed in
+browser_open        = { tier = "show", touches = ["network"] }
+browser_back        = { tier = "show", touches = ["network"] }
+browser_tabs        = { tier = "show", read = "without index" }
+browser_await_login = { tier = "show" }
+browser_fill        = { tier = "do" }
+browser_note        = { tier = "do" }
+# a click or a key (Enter) can submit a form: send, post, buy, delete; it can't be told apart from here
+browser_click       = { tier = "apply", touches = ["network"] }
+browser_press       = { tier = "apply", touches = ["network"] }

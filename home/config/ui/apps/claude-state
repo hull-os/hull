@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# claude-state thinking|waiting|idle|end — Claude Code hook: records this session's state, for the bar's Claude icon
+# ($XDG_RUNTIME_DIR/claude-state/<session>: one word; the bar shows waiting > thinking > idle over all sessions) and
+# for the session registry.
+# Hooks (home/claude/settings.json): UserPromptSubmit/PostToolUse → thinking, Notification → waiting,
+# Stop → idle, SessionEnd → end (files removed).
+# The registry ($XDG_RUNTIME_DIR/sessions/<session>.json; docs/orchestration.md → Session registry): one record a live
+# Claude session, written here on every event from what the hook is given (its stdin and its own environment), merged
+# over what is there so a field another writer added (its task) survives. Never read from a transcript.
+#   id, kind "claude", transcript, cwd, configDir (which login's folder), entrypoint (claude-desktop, cli, …), org (the
+#   desktop account's uuid), thread (CLAUDE_ACCOUNT: set by the persistent tmux thread of that account), hookState
+#   (thinking|waiting|idle), state (working|waiting), startedAt, lastAt, event (the hook that wrote it)
+# On Stop (a turn ended) it also runs `message deliver --session` when the inbox holds anything (stage 4).
+# Atomic (temp file + rename) and serialised per session (flock): two hooks at once never tear it.
+# A session that crashes never sends SessionEnd: readers treat a record whose lastAt is old as stale.
+# tier: do
+# run-by: Claude Code hooks (home/claude/settings.json)
+# see: docs/desktop.md → Top bar
+d="${XDG_RUNTIME_DIR:-/tmp}/claude-state"; mkdir -p "$d"
+in=$(cat)
+session=$(jq -r '.session_id // "claude"' <<<"$in" 2>/dev/null | tr -cd 'A-Za-z0-9_-'); session=${session:-claude}
+case "$1" in
+    end) rm -f "$d/$session" ;;
+    thinking|waiting|idle) printf '%s\n' "$1" > "$d/$session" ;;
+esac
+
+r="${XDG_RUNTIME_DIR:-/tmp}/sessions"; mkdir -p "$r"
+rec="$r/$session.json"
+if [ "$1" = end ]; then rm -f "$rec" "$rec.lock"; exit 0; fi
+case "$1" in thinking) st=working ;; waiting|idle) st=waiting ;; *) exit 0 ;; esac
+now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+exec 9>"$rec.lock"; flock -w 2 9 || exit 0
+old=$(cat "$rec" 2>/dev/null); [ -n "$old" ] || old='{}'
+jq -n --argjson old "$old" --argjson in "$in" --arg id "$session" --arg hook "$1" --arg st "$st" --arg now "$now" \
+   --arg entry "${CLAUDE_CODE_ENTRYPOINT:-}" --arg org "${CLAUDE_CODE_ACCOUNT_UUID:-}" --arg acct "${CLAUDE_ACCOUNT:-}" '
+  ($in.transcript_path // "") as $t
+  | $old + {id: $id, kind: "claude", hookState: $hook, state: $st, lastAt: $now, event: ($in.hook_event_name // $hook)}
+  + (if $t != "" then {transcript: $t, configDir: ($t | sub("/projects/.*$"; ""))} else {} end)
+  + (if ($in.cwd // "") != "" then {cwd: $in.cwd} else {} end)
+  + (if $entry != "" then {entrypoint: $entry} else {} end)
+  + (if $org != "" then {org: $org} else {} end)
+  + (if $acct != "" then {thread: $acct} else {} end)
+  | .startedAt = ($old.startedAt // $now)' > "$rec.tmp.$$" 2>/dev/null && mv -f "$rec.tmp.$$" "$rec" || rm -f "$rec.tmp.$$"
+# a turn ended and a message waits for this session (queued while it worked): type it in now (message deliver, in the
+# background so the hook stays fast). Only when the inbox has something: a directory listing, not a process, otherwise.
+if [ "$st" = waiting ] && [ "$1" != waiting ] && ls "${XDG_STATE_HOME:-$HOME/.local/state}/messages"/*.json >/dev/null 2>&1; then
+    nohup "$HOME/.local/bin/message" deliver --session "$session" >/dev/null 2>&1 &
+fi
+exit 0

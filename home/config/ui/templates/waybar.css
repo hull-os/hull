@@ -1,0 +1,82 @@
+/* ---- base ---- */
+* {
+  font-family: "$font_ui", "$font_icons", sans-serif;
+  font-size: ${font_size_bar}px;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+  box-shadow: none;
+}
+
+window#waybar {
+  background: $color_bar;
+  color: $color_text_muted;
+  border-bottom: 1px solid $color_border;
+}
+
+/* ---- component: button (icon buttons, workspace buttons) ---- */
+#custom-start,
+#custom-claude,
+#custom-voice,
+#custom-terminal,
+#custom-sidebar,
+#workspaces button {
+  padding: 0 10px;
+  color: $color_text_muted;
+  background: transparent;
+  transition: none;
+}
+
+#custom-start,
+#custom-claude,
+#custom-voice,
+#custom-terminal {
+  font-family: "$font_icons", "$font_ui", sans-serif;   /* icon-only buttons: Lucide first */
+  font-size: ${font_size_bar}px;
+  min-width: ${layout_bar_height}px;
+}
+
+#custom-start:hover,
+#custom-claude:hover,
+#custom-voice:hover,
+#custom-sidebar:hover,
+#custom-terminal:hover,
+#workspaces button:hover {
+  background: $color_hover;
+  color: $color_text;
+}
+
+#custom-start:active,
+#custom-claude:active,
+#custom-voice:active,
+#custom-terminal:active,
+#workspaces button:active {
+  background: $color_pressed;
+  color: $color_text;
+}
+
+/* workspace button states */
+#workspaces button        { color: $color_text_dim; }
+#workspaces button.active { color: $color_text; }
+
+/* ---- component: label (read-only info) ---- */
+#clock { color: $color_text; }
+
+#pulseaudio,
+#bluetooth,
+#network {
+  padding: 0 12px;
+  color: $color_text_muted;
+}
+
+/* bluetooth: Lucide first (Inter has its own glyph at that codepoint); brighter while a device is connected */
+#bluetooth { font-family: "$font_icons", "$font_ui", sans-serif; }
+#bluetooth.connected { color: $color_text; }
+
+/* sidebar open */
+#custom-sidebar.visible { color: $color_text; }
+#custom-sidebar.none { color: $color_text_dim; }
+
+/* mic while recording */
+#custom-voice.recording { color: $color_text; background: $color_pressed; }
+

@@ -1,0 +1,32 @@
+# Places: where each app can open (ui-window open APP PLACE; docs/local-agent.md → Windows).
+# Per app (the [name] is a favourite's name in ~/.config/favorites, lower case):
+#   open   = [program, args…]  with {place}: open at one of `places`
+#   places = [ids…]  or  "views": the views the app declares in its help.ts (defineHelp kind "view", in the map)
+#   item   = [program, args…]  with {item}: open at one thing (a task, a conversation, a path); item_is says what,
+#            item_like (a regex) the shape it must have
+# A launch hands the place to the app's running window (it comes forward) or starts it there.
+
+[settings]
+open = ["settings", "--page", "{place}"]
+places = "views"
+
+[planner]
+open = ["personal-calendar", "--open", "{place}"]
+places = ["calendar", "gantt", "settings"]
+item = ["personal-calendar", "--task", "{item}"]
+item_is = "a planner task id (its first 8 characters are enough): opens it in the Gantt"
+item_like = "^[0-9a-f-]{6,36}$"
+
+[assistant]
+item = ["assistant", "--conversation", "{item}"]
+item_is = "a conversation id: opens that conversation"
+item_like = "^[0-9a-zA-Z-]{4,40}$"
+
+[files]
+item = ["browse", "{item}"]
+item_is = "a folder or file path: opens the file manager there"
+
+[studio]
+item = ["studio-harness", "--project", "{item}"]
+item_is = "a Studio project id (a video:ID ref): opens that project in the editor"
+item_like = "^[a-z0-9][a-z0-9-]{1,60}$"

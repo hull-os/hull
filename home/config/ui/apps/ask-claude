@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# ask-claude — bar prompt → the persistent Claude thread (see claude-session) through `message send` (queued while it is mid-turn). Built from ui-prompt.
+# tier: do
+# run-by: the bar's Claude button
+# see: docs/claude.md → Talking to it
+C="$HOME/.config/ui/components"
+text=$("$C/ui-prompt" --label "Ask Claude" --placeholder "Message Claude…") || exit 0
+# through the message inbox: typed in at once, or queued until the thread's turn ends when it is mid-turn
+out=$("$HOME/.local/bin/message" send "thread:${CLAUDE_ACCOUNT:-$("$HOME/.local/bin/hull-accounts" default)}" "$text") || { "$C/ui-notify" --app Claude --title "Couldn't reach Claude" --body "$out"; exit 1; }
+case "$out" in *queued*) "$C/ui-notify" --app Claude --title "Claude is mid-turn" --body "Queued: it is typed in when its turn ends." ;; esac

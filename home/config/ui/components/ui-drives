@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""ui-drives — drive health report (SMART), one block per drive.
+
+    ui-drives            report (uses sudo for smartctl; wheel has passwordless sudo)
+    ui-drives --check    exit 1 if any drive reports a problem (for scripts / system-check)
+
+Background watching is smartd (services.smartd in configuration.nix): it sends a desktop notification
+that stays on screen when a drive starts failing. See docs/storage.md.
+
+tier: read
+run-by: system-check (--check)
+see: docs/storage.md → Drive health
+card: drives
+"""
+import json, subprocess, sys
+
+
+def smart(args):
+    r = subprocess.run(["sudo", "-n", "smartctl", "--json=c", *args], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def attr(d, ident):
+    for a in d.get("ata_smart_attributes", {}).get("table", []):
+        if a.get("id") == ident:
+            return a.get("raw", {}).get("value")
+    return None
+
+
+def main():
+    check = "--check" in sys.argv
+    devs = smart(["--scan-open"]).get("devices", [])
+    if not devs:
+        sys.exit("ui-drives: no drives found (is smartmontools installed and sudo allowed?)")
+    bad = False
+    for dev in devs:
+        d = smart(["-a", "-d", dev.get("type", "auto"), dev["name"]])
+        ok = d.get("smart_status", {}).get("passed")
+        problems = []
+        if ok is False:
+            problems.append("SMART health check FAILED")
+        nv = d.get("nvme_smart_health_information_log", {})
+        if nv:
+            if nv.get("critical_warning"):
+                problems.append(f"critical warning flag {nv['critical_warning']}")
+            if nv.get("media_errors"):
+                problems.append(f"{nv['media_errors']} media errors")
+            if (nv.get("available_spare", 100) or 100) <= (nv.get("available_spare_threshold", 10) or 10):
+                problems.append("spare blocks below threshold")
+        for ident, name in ((5, "reallocated sectors"), (197, "pending sectors"), (198, "uncorrectable sectors")):
+            v = attr(d, ident)
+            if v:
+                problems.append(f"{v} {name}")
+        tests = d.get("ata_smart_self_test_log", {}).get("standard", {}).get("table", []) or \
+                d.get("nvme_self_test_log", {}).get("table", [])
+        last = tests[0] if tests else None
+        if last and not last.get("status", {}).get("passed", last.get("self_test_result", {}).get("value", 0) == 0):
+            problems.append("last self-test failed")
+        bad |= bool(problems)
+        if check:
+            continue
+
+        size = d.get("user_capacity", {}).get("bytes") or nv.get("total_capacity") or 0
+        hours = d.get("power_on_time", {}).get("hours")
+        temp = d.get("temperature", {}).get("current")
+        print(f"{dev['name']}  {d.get('model_name', '?')}  ({size / 1e9:.0f} GB)")
+        print(f"  health      {'PROBLEM: ' + '; '.join(problems) if problems else 'good'}")
+        if temp is not None:
+            print(f"  temperature {temp} °C")
+        if hours is not None:
+            print(f"  powered on  {hours:,} h ({hours / 24 / 365:.1f} years)")
+        if nv:
+            print(f"  wear        {nv.get('percentage_used', '?')}% used, spare {nv.get('available_spare', '?')}%, "
+                  f"{nv.get('unsafe_shutdowns', '?')} unsafe shutdowns")
+        else:
+            print(f"  sectors     reallocated {attr(d, 5) or 0}, pending {attr(d, 197) or 0}, uncorrectable {attr(d, 198) or 0}")
+        if last:
+            kind = last.get("type", {}).get("string", "self-test")
+            res = last.get("status", {}).get("string") or last.get("self_test_result", {}).get("string", "?")
+            print(f"  self-test   {kind}: {res}")
+        else:
+            print("  self-test   none yet (smartd runs a short one daily at 03:00)")
+        print()
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# ui-ocr — read text off the screen (or an image) with Tesseract.
+#   ui-ocr [--full | --region | --window | IMAGE]     (default --window: the focused window)
+# tier: read
+# touches: screen
+# see: docs/ui-library.md → Components
+# card: quote
+a="${1:---window}"
+if [ -f "$a" ]; then img="$a"; else img=$("$HOME/.config/ui/components/ui-screenshot" "$a" "${XDG_RUNTIME_DIR:-/tmp}/ui-ocr.png") || exit 1; fi
+tesseract "$img" - 2>/dev/null

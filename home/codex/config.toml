@@ -1,0 +1,8 @@
+# Codex CLI on this desktop (docs/iso.md → Per-harness setup). Linked to ~/.codex/config.toml on the image.
+# Same posture as Claude Code here (home/claude/settings.json): ask before anything that changes the system, forbid a
+# few commands outright (rules/default.rules), and keep file writes inside the project.
+approval_policy = "on-request"     # it pauses before running generated commands; rules/default.rules decides what is forbidden
+sandbox_mode = "workspace-write"   # writes only inside the working folder (+ /tmp); no network unless a command is approved
+
+[sandbox_workspace_write]
+network_access = false

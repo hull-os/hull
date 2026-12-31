@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# system-check — verify the desktop is healthy. Run after any change.
+# Exit code = number of failed checks.
+# tier: read
+# see: CLAUDE.md
+# card: checks
+fail=0
+ok()   { printf '  \e[32m✓\e[0m %s\n' "$1"; }
+bad()  { printf '  \e[31m✗\e[0m %s\n' "$1"; [ -n "$2" ] && printf '      → %s\n' "$2"; fail=$((fail + 1)); }
+warn() { printf '  \e[33m!\e[0m %s\n' "$1"; [ -n "$2" ] && printf '      → %s\n' "$2"; }
+# The release image (docs/iso.md): a flake host with no /etc/nixos/configuration.nix. Checks of this desktop's own hardware, drives and
+# installed extras are skipped there, or only warn (`soft`): the image downloads its model and voice files later.
+image=0; [ ! -e /etc/nixos/configuration.nix ] && [ -f "$HOME/system/flake.nix" ] && image=1   # NixOS makes an empty /etc/nixos there too
+soft() { if [ "$image" = 1 ]; then warn "$@"; else bad "$@"; fi; }
+
+echo "System"
+# the release image builds ~/system as a flake (docs/iso.md) and has no /etc/nixos; this desktop links it
+if [ "$image" = 1 ]; then
+    ok "built from the ~/system flake (release image)"
+else
+    [ "$(readlink -f /etc/nixos)" = "$HOME/system/nixos" ] && ok "/etc/nixos → ~/system/nixos" || bad "/etc/nixos is not linked to ~/system/nixos"
+fi
+failed=$(systemctl --failed --no-legend --plain | awk '{print $1}')
+[ -z "$failed" ] && ok "no failed system services" || bad "failed services: $failed" "systemctl status <unit>"
+if [ "$image" = 0 ]; then
+    mountpoint -q "$HOME/GitHub" && ok "~/GitHub mounted (SSD)" || bad "~/GitHub not mounted" "see docs/troubleshooting.md (SSD drive)"
+fi
+if [ "$image" = 0 ]; then
+    systemctl is-active -q smartd && "$HOME/.config/ui/components/ui-drives" --check >/dev/null 2>&1 && ok "drives healthy (smartd watching)" || bad "drive problem or smartd not running" "ui-drives; systemctl status smartd"
+fi
+# the local model (docs/local-agent.md → Models and routing): Ollama answering, with the agent's model pulled.
+# Only lists models: loading one would take seconds and 5.6 GB of GPU memory.
+if tags=$(curl -sf --max-time 3 localhost:11434/api/tags); then
+    # the agent's model: the one first-boot onboarding picked for this machine (~/.config/hull/local-model), else qwen3:8b
+    lm=$(cat "$HOME/.config/hull/local-model" 2>/dev/null); lm=${lm:-qwen3:8b}
+    if [ "$image" = 1 ]; then hint="download one in the welcome screen (needs internet), or sign in to Claude Code or Codex"; else hint="ollama pull $lm (the service stores it in /mnt/backup/ollama)"; fi
+    grep -qF "\"$lm\"" <<<"$tags" && ok "local model ready (Ollama, $lm)" || soft "Ollama runs but $lm is missing" "$hint"
+else
+    soft "Ollama not answering on localhost:11434" "systemctl status ollama (needs /mnt/backup mounted)"
+fi
+# the local agent's gateway (docs/local-agent.md → agentd as built): answering on its socket
+n=$(timeout 5 agentd ls 2>/dev/null | wc -l)
+[ "$n" -gt 0 ] && systemctl --user is-active -q agentd && ok "agentd gateway answering ($n tools)" || bad "agentd not answering" "systemctl --user status agentd"
+# the local agent itself (docs/local-agent.md → Running, changing and checking it): its service answering, and
+# whether the free cloud backends have their keys. Only tests that the key files exist: they are never read here.
+timeout 5 agent ls >/dev/null 2>&1 && systemctl --user is-active -q agent && ok "local agent answering (agent service)" || bad "local agent not answering" "systemctl --user status agent; journalctl --user -u agent"
+if [ "$image" = 0 ]; then   # the owner's free cloud accounts: the image has none
+    keys=""; for k in groq gemini; do [ -e "$HOME/.local/share/local-agent/$k.env" ] && keys="$keys $k"; done
+    [ -n "$keys" ] && ok "free cloud keys present:$keys" || warn "no free cloud keys yet (Groq, Gemini): the agent runs on the local model only" "planner: Owner: Groq API key / Gemini API key"
+fi
+
+# the build service itself (docs/system-service.md): running and answering; its last job
+if systemctl is-active -q sysbuildd && "$HOME/.local/bin/sysbuild" status >/dev/null 2>&1; then
+    last=$(python3 -c '
+import json
+d = json.load(open("/run/sysbuild/status.json")); j = d.get("last") or {}
+run = d.get("running")
+why = (j.get("requests") or [{}])[0].get("why") or j.get("kind")
+print("building now" if run else ("last job %s: %s" % (j.get("state"), why) if j else "no jobs yet"))' 2>/dev/null)
+    case "$last" in
+        *"last job failed"*) warn "build service: $last" "sysbuild log; Settings → System" ;;
+        *) ok "build service running (sysbuild): $last" ;;
+    esac
+else
+    bad "build service not answering (sysbuildd)" "systemctl status sysbuildd; builds: ! sudo nixos-rebuild switch"
+fi
+
+# the build service's watch (docs/system-service.md → Watch): its last findings
+if [ -r /run/sysbuild/status.json ]; then
+    watch=$(python3 -c '
+import json
+w = json.load(open("/run/sysbuild/status.json")).get("watch") or {}
+bad = [f"{v.get(\"label\", k)}: {v.get(\"detail\", \"\")}" for k, v in w.items() if not v.get("ok")]
+print("none" if not w else "\n".join(bad))' 2>/dev/null)
+    case "$watch" in
+        "") ok "watch: no problems (sysbuild)" ;;
+        none) warn "watch hasn't run yet (sysbuild)" ;;
+        *) bad "watch: $(echo "$watch" | head -1)" "$(echo "$watch" | sed -n 2,3p)" ;;
+    esac
+fi
+
+# what's newer (system-updates; Settings → System picks upgrades): information, never a failure
+if [ -r "$HOME/.cache/system-updates.json" ]; then
+    upd=$(python3 -c '
+import json, datetime as dt
+d = json.load(open("'"$HOME"'/.cache/system-updates.json"))
+e = [x for x in d["entries"] if x["group"] != "Packages"]
+age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(d["checked_at"])
+h = int(age.total_seconds() // 3600)
+print(f"{len(e)} update(s) available" if e else "everything current", f"(checked {h} h ago)" if h else "(checked just now)")' 2>/dev/null)
+    [ -n "$upd" ] && ok "updates: $upd" || warn "updates: couldn't read the last check" "system-updates"
+fi
+
+echo "Hyprland"
+if hyprctl version >/dev/null 2>&1; then
+    errs=$(hyprctl configerrors 2>/dev/null | grep -v '^\s*$')
+    [ -z "$errs" ] && ok "config loads with no errors" || bad "config errors" "$(echo "$errs" | head -3)"
+    hyprctl plugin list 2>/dev/null | grep -q hyprtabs && ok "hyprtabs plugin loaded" || bad "hyprtabs plugin not loaded" "hyprctl plugin load \$(readlink -f /etc/hypr/plugins/libhyprtabs.so)"
+    hyprctl plugin list 2>/dev/null | grep -q hyprsnip && ok "hyprsnip plugin loaded (right-drag snip)" || bad "hyprsnip plugin not loaded" "hyprctl plugin load \$(readlink -f /etc/hypr/plugins/libhyprsnip.so)"
+    [ -f "$HOME/.config/ui/build/theme.lua" ] && ok "UI theme generated" || bad "UI theme missing" "run ui-build"
+else
+    bad "Hyprland not reachable (hyprctl)"
+fi
+
+echo "Desktop"
+bp=$(cat "${XDG_RUNTIME_DIR:-/tmp}/bar.pid" 2>/dev/null)
+if [ -n "$bp" ] && kill -0 "$bp" 2>/dev/null && ! pgrep -x .waybar-wrapped >/dev/null; then ok "top bar running (ui/apps/bar)"
+else bad "top bar not running (or waybar running too)" "pkill -x .waybar-wrapped; hyprctl dispatch 'hl.dsp.exec_cmd(\"$HOME/.config/ui/apps/bar/bar\")' (fallback: waybar)"; fi
+mp=$(cat "${XDG_RUNTIME_DIR:-/tmp}/menu.pid" 2>/dev/null)
+if [ -n "$mp" ] && kill -0 "$mp" 2>/dev/null && [ -S "${XDG_RUNTIME_DIR:-/tmp}/ui-menu.sock" ]; then ok "drop-down menus running (ui/apps/menu)"
+else bad "menu process not running (+ / start / power fall back to fuzzel)" "hyprctl dispatch 'hl.dsp.exec_cmd(\"$HOME/.config/ui/apps/menu/menu\")'"; fi
+pgrep -x mako >/dev/null && ok "notifications (mako) running" || bad "mako not running" "hyprctl dispatch 'hl.dsp.exec_cmd(\"mako\")'"
+
+echo "Claude"
+if [ "$image" = 1 ]; then
+    # the image has no persistent thread or personal settings (claude-session is set up when the user picks Claude Code); what it
+    # does ship is the managed settings with the tier gate (docs/local-agent.md → Every harness)
+    jq -e '.hooks.PreToolUse' /etc/claude-code/managed-settings.json >/dev/null 2>&1 && ok "tier gate hook configured for Claude Code (managed settings)" || bad "tier gate hook missing from /etc/claude-code/managed-settings.json" "nixos/modules/harness-gate.nix writes it"
+else
+    if tmux has-session -t =claude 2>/dev/null; then ok "persistent thread running (tmux: claude)"
+    elif pgrep -f '/bin/claude( |$)' >/dev/null; then ok "Claude running in a terminal (thread moves to tmux once that closes)"
+    else warn "no Claude thread running" "claude-session ensure"; fi
+    jq -e '.hooks.Stop' "$HOME/.claude/settings.json" >/dev/null 2>&1 && ok "finish-notification hook configured" || bad "Stop hook missing in ~/.claude/settings.json"
+fi
+
+echo "Voice & tools"
+V="$HOME/.local/share/ui-voice"
+if [ "$image" = 1 ]; then vhint="download the voice in the welcome screen (needs internet)"; else vhint="see docs/ui-library.md → Voice data"; fi
+[ -x "$V/venv/bin/python3" ] && [ -f "$V/models/kokoro-v1.0.onnx" ] && ok "speech (Kokoro) installed" || soft "speech not set up" "$vhint"
+[ -f "$V/models/ggml-large-v3-turbo-q5_0.bin" ] && command -v whisper-cli >/dev/null && ok "voice input (whisper) installed" || soft "voice input not set up" "$vhint"
+if [ "$image" = 0 ]; then   # the owner's skills and agentic browser are not on the image (release/manifest.toml)
+    [ -f "$HOME/.claude/skills/desktop/SKILL.md" ] && ok "desktop skill linked" || bad "desktop skill missing" "ln -sfn ~/system/home/claude/skills ~/.claude/skills"
+    grep -q '"browser"' "$HOME/.claude.json" 2>/dev/null && ok "agentic browser MCP registered" || warn "agentic browser MCP not registered" "see docs/claude.md"
+fi
+
+miss=""
+# the image links only the commands nixos/modules/home-links.nix lists (the rest belong to a harness or to the owner's desktop)
+only=""; [ "$image" = 1 ] && only=" $(sed -n 's/^  bin = \[\(.*\)\];.*/\1/p' "$HOME/system/nixos/modules/home-links.nix" | tr -d '"') "
+for f in "$HOME"/system/bin/*; do
+    [ -f "$f" ] && [ -x "$f" ] || continue
+    [ "$image" = 1 ] && [[ "$only" != *" $(basename "$f") "* ]] && continue
+    [ "$(readlink -f "$HOME/.local/bin/$(basename "$f")" 2>/dev/null)" = "$(readlink -f "$f")" ] || miss="$miss $(basename "$f")"
+done
+[ -z "$miss" ] && ok "every ~/system/bin command is on PATH (~/.local/bin)" || bad "not linked into ~/.local/bin:$miss" "for c in$miss; do ln -sfn ~/system/bin/\$c ~/.local/bin/\$c; done"
+
+echo "Repo"
+cd "$HOME/system" 2>/dev/null && {
+    if git rev-parse >/dev/null 2>&1; then
+        d=$(git status --porcelain | wc -l)
+        [ "$d" = 0 ] && ok "~/system committed (clean)" || warn "$d uncommitted change(s) in ~/system" "git -C ~/system status"
+        a=$(git rev-list --count @{u}..HEAD 2>/dev/null || echo "?")
+        [ "$a" = 0 ] && ok "pushed to GitHub" || warn "$a commit(s) not pushed" "git -C ~/system push"
+    else warn "~/system is not a git repo yet"; fi
+    if n=$(planner next -n 999 --owner 2>/dev/null | wc -l); then
+        ok "planner answers ($n open task(s); \`planner next\`)"
+    else warn "planner doesn't answer (open work lives there)" "systemctl --user status personal-calendar-server"; fi
+    # the release image's planner is on its own local Postgres, never a hosted one (docs/iso.md → Data and secrets):
+    # fail closed if its service has no database URL, or one with a network host, or a db.env could point it elsewhere.
+    # This desktop (image=0) keeps its hosted database and is not checked.
+    if [ "$image" = 1 ]; then
+        url=$(systemctl --user show personal-calendar-server -p Environment 2>/dev/null | grep -o 'PC_DATABASE_URL=[^" ]*' | cut -d= -f2-)
+        dbenv="$HOME/.local/share/personal-calendar/db.env"
+        if [ -z "$url" ]; then
+            bad "planner has no local database set (PC_DATABASE_URL)" "hull.localPlannerDatabase.enable on host vm (nixos/modules/local-planner-db.nix)"
+        elif ! grep -qE '^postgres(ql)?://[^@/:]*@?/[^?/]+\?host=/run/postgresql$' <<<"$url"; then
+            bad "planner database is not this machine's local socket: $url" "host vm must use the local Postgres socket only"
+        elif [ -e "$dbenv" ]; then
+            bad "a planner connection file exists ($dbenv)" "remove it: the image's planner uses only its local database"
+        else
+            ok "planner on its own local database (unix socket)"
+        fi
+    fi
+    # every harness's instructions (AGENTS.md, Claude's) are generated from home/agents/instructions.md (docs/iso.md → Harnesses)
+    if a=$("$HOME/system/bin/agents-md" --check 2>&1); then ok "harness instructions current (agents-md)"
+    else bad "harness instructions out of date: $(head -1 <<<"$a")" "edit home/agents/instructions.md, then agents-md"; fi
+    m=$("$HOME/.config/ui/components/ui-map" --check 2>&1)
+    if [ $? = 0 ]; then ok "system map current ($(grep -o '[0-9]* commands' <<<"$m"); docs/system-map.md)"
+    else bad "system map: $(wc -l <<<"$m") problem(s): $(head -1 <<<"$m")" "ui-map --check (lists them); fix the header, then ui-map"; fi
+}
+
+echo
+[ $fail = 0 ] && echo "All good." || echo "$fail problem(s)."
+exit $fail

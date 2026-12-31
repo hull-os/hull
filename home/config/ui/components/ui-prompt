@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# ui-prompt — single-line text input component, centred under the bar.
+#   ui-prompt [--label TEXT] [--placeholder TEXT]
+# Prints the entered text. Exit 1 if cancelled/empty. Toggles like ui-menu.
+# tier: show
+# see: docs/ui-library.md → Components
+. "$HOME/.config/ui/build/tokens.sh"
+label=""; placeholder=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --label) label="$2"; shift 2 ;;
+        --placeholder) placeholder="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+
+if pkill -x fuzzel; then exit 1; fi
+
+text=$(fuzzel --dmenu --prompt-only="${label:+$label  }" --placeholder="$placeholder" \
+         --anchor=top --y-margin=$((UI_BAR_HEIGHT + 4)) --width="$UI_PROMPT_WIDTH" --lines=1 </dev/null) || exit 1
+[ -z "${text//[[:space:]]/}" ] && exit 1
+printf '%s\n' "$text"

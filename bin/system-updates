@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""system-updates — what's newer than what this machine runs (read-only: never updates anything).
+  system-updates            the quick checks: the NixOS channel (and the next release), Hyprland upstream, our apps'
+                            commits not built yet, the apps' library pins
+  system-updates --full     also: build the next channel without switching and list every package that would change
+                            (slow, downloads a lot; the weekly run), and the apps' npm/pnpm security advisories
+  system-updates --json     print the whole result (it's also kept in ~/.cache/system-updates.json)
+
+Settings → System shows it and picks upgrades from it; the weekly upgrade notification comes from it
+(docs/system-service.md → Upgrades). It never moves the channel or switches: upgrades go through `sysbuild`.
+tier: read
+touches: network
+see: docs/system-service.md → Upgrades
+card: updates
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+HOME = os.path.expanduser("~")
+# the build service runs this after each build with its own short PATH: the system's tools (nixos-version, git, nix)
+# must be found anyway
+os.environ["PATH"] = os.pathsep.join(["/run/current-system/sw/bin", os.environ.get("PATH", "")])
+CACHE = os.path.join(HOME, ".cache", "system-updates.json")
+NEXT_LINK = os.path.join(HOME, ".cache", "system-updates-next")
+APPS = [("Planner", "calendar", f"{HOME}/src/personal-calendar", "npm"),
+        ("Job search", "harness", f"{HOME}/GitHub/application-harness", "npm"),
+        ("Settings", "settings", f"{HOME}/src/settings", "npm"),
+        ("Browse", "browse", f"{HOME}/src/browse", "npm")]
+LIBS = [("@chris/ui", "ui", f"{HOME}/src/ui", 7), ("@chris/tokens", "design-system", f"{HOME}/src/design-system", 40)]
+BUILT = "/var/lib/sysbuild/apps.json"  # sysbuild's record: each app's main at its last successful build
+NOTABLE = ("hyprland", "linux", "nvidia", "mesa", "systemd", "pipewire", "networkmanager", "bluez", "kitty", "mako",
+           "webkitgtk", "nix", "python3", "nodejs", "rustc", "glibc")
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def fetch(url: str, timeout=20) -> tuple[str, str]:
+    """(final url after redirects, body)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "system-updates"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.geturl(), r.read(200_000).decode(errors="replace")
+
+
+def exists(url: str) -> bool:
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "system-updates"})
+        with urllib.request.urlopen(req, timeout=20):
+            return True
+    except Exception:
+        return False
+
+
+def sh(*cmd, cwd=None, timeout=120) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+
+
+def entry(group, name, installed, available, kind, how, source="", note="") -> dict:
+    return {"group": group, "name": name, "installed": installed, "available": available, "kind": kind,
+            "how_to_update": how, "source": source, "note": note}
+
+
+# ---- the layers (each returns entries; a failure is an entry with kind "error", never a crash)
+
+def channel() -> tuple[list[dict], dict]:
+    out, info = [], {}
+    version = sh("nixos-version").stdout.split()[0]           # 26.11.937.dd3cfcafd316
+    release = ".".join(version.split(".")[:2])                # 26.11
+    rev = sh("nixos-version", "--revision").stdout.strip()
+    url = f"https://channels.nixos.org/nixos-{release}"
+    final, _ = fetch(url)                                     # → releases.nixos.org/nixos/26.11/nixos-26.11.2320.ff8c…
+    label = final.rstrip("/").rsplit("/", 1)[-1].removeprefix("nixos-")
+    _, latest_rev = fetch(f"{url}/git-revision")
+    latest_rev = latest_rev.strip()
+    info = {"release": release, "installed": version, "installed_revision": rev, "latest": label,
+            "latest_revision": latest_rev, "nixexprs": f"{final.rstrip('/')}/nixexprs.tar.xz"}
+    if latest_rev and latest_rev != rev:
+        commits = ""
+        try:
+            _, body = fetch(f"https://api.github.com/repos/NixOS/nixpkgs/compare/{rev}...{latest_rev}?per_page=1")
+            commits = f", {json.loads(body).get('total_commits', '?')} nixpkgs commits"
+        except Exception:
+            pass
+        out.append(entry("OS", f"NixOS {release} channel", version.rsplit(".", 1)[0], label.rsplit(".", 1)[0], "release",
+                         "sysbuild upgrade (Settings → System, or Approve on the weekly notification)", url,
+                         f"security and bug fixes for {release}{commits}"))
+    y, m = int(release[:2]), int(release[3:])
+    nxt = f"{y}.11" if m == 5 else f"{y + 1:02d}.05"
+    info["next_release"] = nxt
+    if exists(f"https://channels.nixos.org/nixos-{nxt}"):
+        out.append(entry("OS", f"NixOS {nxt}", release, nxt, "major", "a release upgrade: change the channel (owner, by hand; read the release notes)",
+                         f"https://nixos.org/manual/nixos/stable/release-notes", "a new NixOS release is out"))
+    return out, info
+
+
+def hyprland() -> list[dict]:
+    out = []
+    pkg = os.path.realpath("/run/current-system/sw/bin/Hyprland")
+    m = re.search(r"hyprland-([\d.]+)", pkg)
+    installed = m.group(1) if m else "?"
+    _, body = fetch("https://api.github.com/repos/hyprwm/Hyprland/releases/latest")
+    latest = json.loads(body).get("tag_name", "").lstrip("v")
+    if latest and latest != installed:
+        out.append(entry("Desktop", "Hyprland (upstream)", installed, latest, "minor",
+                         "arrives with a channel upgrade; hyprtabs/hyprsnip must be rebuilt (and maybe fixed) for it",
+                         "https://github.com/hyprwm/Hyprland/releases", "info: newer upstream than the channel"))
+    src = sh("git", "-C", f"{HOME}/src/hyprland-src", "describe", "--tags").stdout.strip().lstrip("v")
+    if src and src != installed:
+        out.append(entry("Desktop", "~/src/hyprland-src", src, installed, "commits",
+                         "git -C ~/src/hyprland-src checkout v<running version> (the plugins are read against it)", "",
+                         "the source checkout doesn't match the running Hyprland"))
+    return out
+
+
+def apps() -> list[dict]:
+    out = []
+    try:
+        with open(BUILT) as f:
+            built = json.load(f).get("built", {})
+    except (OSError, ValueError):
+        built = {}
+    latest = {}
+    for lib, repo, d, n in LIBS:
+        sh("git", "-C", d, "fetch", "-q", "origin", timeout=60)
+        latest[repo] = (lib, sh("git", "-C", d, "rev-parse", f"--short={n}", "origin/main").stdout.strip(), d)
+    for label, key, d, _pm in APPS:
+        if not os.path.isdir(d):
+            continue
+        head = sh("git", "-C", d, "rev-parse", "main").stdout.strip()
+        b = built.get(key)
+        if b and head and b != head:
+            n = sh("git", "-C", d, "rev-list", "--count", f"{b}..{head}").stdout.strip() or "?"
+            subj = sh("git", "-C", d, "log", "-1", "--format=%s", head).stdout.strip()
+            out.append(entry("Our apps", label, b[:7], head[:7], "commits", "sysbuild request (committed, not built yet)",
+                             d, f"{n} commit(s) not built; latest: {subj[:80]}"))
+        try:
+            with open(f"{d}/package.json") as f:
+                pkg = f.read()
+        except OSError:
+            continue
+        for repo, (lib, sha, libdir) in latest.items():
+            m = re.search(rf"Kysetopher/{repo}/archive/([0-9a-f]+)", pkg)
+            if not m or not sha or m.group(1).startswith(sha) or sha.startswith(m.group(1)):
+                continue
+            n = sh("git", "-C", libdir, "rev-list", "--count", f"{m.group(1)}..origin/main").stdout.strip() or "?"
+            out.append(entry("Libraries", f"{label}: {lib}", m.group(1)[:7], sha[:7], "commits",
+                             f"sysbuild bump {'ui' if repo == 'ui' else 'tokens'} --only {key} (or automatically when {label} is next changed)",
+                             libdir, f"{n} library commit(s) behind"))
+    return out
+
+
+def packages(info: dict) -> list[dict]:
+    """--full: build the next channel's system (no switch) and list what changes."""
+    if not info.get("nixexprs") or info.get("latest_revision") == info.get("installed_revision"):
+        return []
+    r = sh("nix-build", "<nixpkgs/nixos>", "-A", "system", "-I", f"nixpkgs={info['nixexprs']}",
+           "-I", "nixos-config=/etc/nixos/configuration.nix", "--out-link", NEXT_LINK, "--quiet", timeout=4 * 3600)
+    if r.returncode != 0:
+        tail = [l for l in r.stderr.splitlines() if "error" in l.lower()][-3:]
+        return [entry("OS", "next channel build", "", "", "error", "", "", "the next channel didn't build: " + " / ".join(tail)[:300])]
+    d = sh("nix", "--extra-experimental-features", "nix-command", "store", "diff-closures", "/run/current-system", NEXT_LINK, timeout=600)
+    return parse_diff(d.stdout)
+
+
+def parse_diff(text: str) -> list[dict]:
+    """`nix store diff-closures` lines ("hyprland: 0.57.2 → 0.58.0, +1.2 MiB") → package entries (version changes
+    only; added/removed ∅ and size-only lines are left out)."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^([\w.+-]+): (.+?) → (.+?)(?:, [+-][\d.]+ \w+)?$", line.strip())
+        if not m or "∅" in (m.group(2) + m.group(3)):
+            continue
+        name, a, b = m.groups()
+        notable = name.lower().startswith(NOTABLE)
+        out.append(entry("Packages", name, a, b, "notable" if notable else "package", "comes with the channel upgrade", "",
+                         "plugins must be rebuilt for it" if name.lower() == "hyprland" else ""))
+    return out
+
+
+def advisories() -> list[dict]:
+    out = []
+    for label, _key, d, pm in APPS:
+        if not os.path.isdir(d):
+            continue
+        cmd = "npm audit --json --package-lock-only" if pm == "npm" else "pnpm audit --json"
+        r = sh("nix-shell", "-p", "nodejs" if pm == "npm" else "pnpm_10", "--run", cmd, cwd=d, timeout=300)
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            continue
+        v = (data.get("metadata") or {}).get("vulnerabilities") or {}
+        serious = {k: v.get(k, 0) for k in ("critical", "high", "moderate")}
+        if any(serious.values()):
+            out.append(entry("Advisories", label, "", "", "advisory", f"update the dependency in {d} (npm/pnpm audit)", d,
+                             ", ".join(f"{n} {k}" for k, n in serious.items() if n)))
+    return out
+
+
+TIMELINE_MAX = 60  # commits per library line (newest); an app pinned further back shows as "older"
+
+
+def libraries() -> list[dict]:
+    """Each library's recent commits (oldest → latest on origin/main, with dates) and where every app is pinned:
+    Settings → System → Updates draws it (docs/system-service.md → Upgrades). Run after apps() (it fetched)."""
+    out = []
+    for lib, repo, d, _n in LIBS:
+        key = "ui" if repo == "ui" else "tokens"
+        pins = []
+        for label, app, ad, _pm in APPS:
+            try:
+                with open(f"{ad}/package.json") as f:
+                    m = re.search(rf"Kysetopher/{repo}/archive/([0-9a-f]+)", f.read())
+            except OSError:
+                continue
+            if m:
+                full = sh("git", "-C", d, "rev-parse", "--verify", "-q", m.group(1) + "^{commit}").stdout.strip()
+                pins.append({"label": label, "app": app, "pin": m.group(1)[:7], "sha": full})
+        log = sh("git", "-C", d, "log", f"-{TIMELINE_MAX}", "--format=%H%x1f%h%x1f%s%x1f%cI", "origin/main").stdout
+        commits = [dict(zip(("sha", "short", "subject", "date"), ln.split("\x1f"))) for ln in log.splitlines() if ln]
+        commits.reverse()
+        index = {c["sha"]: i for i, c in enumerate(commits)}
+        start = 0  # the whole window: Settings → System lines them up with the system versions
+        commits = commits[start:]
+        index = {c["sha"]: i for i, c in enumerate(commits)}
+        for p in pins:
+            p["at"] = index.get(p["sha"])  # None: older than the line (or not on origin/main)
+            p["behind"] = len(commits) - 1 - p["at"] if p["at"] is not None else None
+            if p["at"] is None and p["sha"]:
+                n = sh("git", "-C", d, "rev-list", "--count", f"{p['sha']}..origin/main").stdout.strip()
+                p["behind"] = int(n) if n.isdigit() else None
+            del p["sha"]
+        for c in commits:
+            del c["sha"]
+        out.append({"lib": lib, "key": key, "latest": commits[-1]["short"] if commits else "", "commits": commits,
+                    "apps": pins})
+    return out
+
+
+def main() -> int:
+    full, as_json = "--full" in sys.argv, "--json" in sys.argv
+    result = {"checked_at": now(), "full": full, "entries": [], "channel": {}, "libraries": [], "errors": []}
+    layers = [("channel", None), ("hyprland", hyprland), ("apps", apps)]
+    for name, fn in layers:
+        try:
+            if name == "channel":
+                e, info = channel()
+                result["channel"] = info
+            else:
+                e = fn()
+            result["entries"] += e
+        except Exception as ex:  # one layer's failure (the network…) must not lose the others
+            result["errors"].append(f"{name}: {type(ex).__name__}: {ex}")
+    try:
+        result["libraries"] = libraries()
+    except Exception as ex:
+        result["errors"].append(f"libraries: {type(ex).__name__}: {ex}")
+    if full:
+        for name, fn in (("packages", lambda: packages(result["channel"])), ("advisories", advisories)):
+            try:
+                result["entries"] += fn()
+            except Exception as ex:
+                result["errors"].append(f"{name}: {type(ex).__name__}: {ex}")
+    else:
+        try:  # keep the last full run's package list and advisories
+            with open(CACHE) as f:
+                old = json.load(f)
+            if old.get("channel", {}).get("latest_revision") == result["channel"].get("latest_revision"):
+                result["entries"] += [x for x in old.get("entries", []) if x["group"] in ("Packages", "Advisories")]
+                result["full_checked_at"] = old.get("full_checked_at") or (old["checked_at"] if old.get("full") else None)
+        except (OSError, ValueError, KeyError):
+            pass
+    if full:
+        result["full_checked_at"] = result["checked_at"]
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(CACHE + ".tmp", "w") as f:
+        json.dump(result, f, indent=1)
+    os.replace(CACHE + ".tmp", CACHE)
+
+    if as_json:
+        print(json.dumps(result, indent=1))
+        return 0
+    ups = [x for x in result["entries"] if x["group"] != "Packages"]
+    pk = [x for x in result["entries"] if x["group"] == "Packages"]
+    if not ups and not pk:
+        print("everything is current")
+    for x in ups:
+        arrow = f"{x['installed']} → {x['available']}" if x["installed"] or x["available"] else ""
+        print(f"{x['group']:<11} {x['name']}: {arrow}{'  (' + x['note'] + ')' if x['note'] else ''}")
+    if pk:
+        notable = [x for x in pk if x["kind"] == "notable"]
+        print(f"Packages    {len(pk)} change with the channel upgrade"
+              + (": " + ", ".join(f"{x['name']} {x['installed']} → {x['available']}" for x in notable[:8]) if notable else ""))
+    for e in result["errors"]:
+        print(f"(couldn't check {e})", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

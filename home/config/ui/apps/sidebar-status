@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# sidebar-status — the sidebar's state for waybar's custom/sidebar: open / hidden / none.
+# tier: read
+# run-by: waybar (the fallback bar)
+# see: docs/desktop.md → The Claude terminal's sidebar
+case "$("$HOME/.config/ui/components/ui-sidebar" status)" in
+    visible) printf '{"text":"","class":"visible","tooltip":"Hide sidebar (SUPER+B)"}\n' ;;
+    hidden)  printf '{"text":"","class":"hidden","tooltip":"Show sidebar (SUPER+B)"}\n' ;;
+    *)       printf '{"text":"","class":"none","tooltip":"Sidebar (empty)"}\n' ;;
+esac

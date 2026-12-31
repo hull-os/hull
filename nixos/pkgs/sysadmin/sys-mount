@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""sys-mount — mount or unmount a drive's filesystem (through udisks, like the file manager: under /run/media).
+
+    sys-mount                    what is mounted where (= sys-mount list)
+    sys-mount mount DEVICE       mount a partition, e.g. /dev/sdb1 (prints where)
+    sys-mount unmount DEVICE     unmount it (a device or its mount point)
+Never the system's own filesystems (/, /boot, /nix, swap). An internal disk may need the owner's password (polkit);
+that goes through agentd-root once it exists.
+
+tier: do
+tier read: list, (no args)
+undo mount: sys-mount unmount {2}
+undo unmount: sys-mount mount {2}
+see: docs/system-admin.md
+card list, -: drives
+card mount, unmount: action drives
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sysadmin as sa  # noqa: E402
+
+
+def device_for(target):
+    if target.startswith("/dev/"):
+        return target
+    for d in sa.disks():
+        for p in d["parts"]:
+            if target in p["mounts"]:
+                return p["path"]
+    raise sa.Refused(f"{target} isn't a device or a mount point here")
+
+
+def run(args):
+    if not args or args[0] == "list":
+        for d in sa.disks():
+            for p in d["parts"]:
+                for m in p["mounts"]:
+                    print(f"{p['path']:<18} {m}")
+        return 0
+    if args[0] not in ("mount", "unmount") or len(args) != 2:
+        raise sa.Refused("usage: sys-mount [list] | mount DEVICE | unmount DEVICE")
+    dev = device_for(args[1])
+    disk, part = sa.find(dev)
+    if not disk or not part:
+        raise sa.Refused(f"{dev} isn't a partition here (sys-disks)")
+    if set(part["mounts"]) & sa.SYSTEM_MOUNTS:
+        raise sa.Refused(f"{dev} is the system's own ({', '.join(part['mounts'])})")
+    if args[0] == "mount" and part["mounts"]:
+        print(f"{dev} is already mounted at {', '.join(part['mounts'])}")
+        return 0
+    if args[0] == "unmount" and not part["mounts"]:
+        print(f"{dev} isn't mounted")
+        return 0
+    r = subprocess.run(["udisksctl", args[0], "-b", dev, "--no-user-interaction"], capture_output=True, text=True)
+    print((r.stdout or r.stderr).strip())
+    return r.returncode
+
+
+sa.main(run)

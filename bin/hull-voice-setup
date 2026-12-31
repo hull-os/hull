@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""hull-voice-setup — download the voice data: speech in (whisper tiny.en) and speech out (Kokoro).
+
+  hull-voice-setup status [--json]   installed or not, and what is missing
+  hull-voice-setup install           download what is missing (~430 MB), check each file against its pinned
+                                       SHA-256, build the Python venv for Kokoro, restart ui-voiced. Prints one
+                                       JSON line per step: {"step", "percent"}; the last is {"done": true} or {"error"}
+
+The files are not in the image (docs/iso.md → Image size budget); first-boot onboarding offers this when the machine has
+the room (hull-hwcheck says voice fits). Files go to ~/.local/share/ui-voice (docs/ui-library.md → Voice data). Only the
+three pinned URLs below are fetched, and a file that doesn't match its checksum is deleted, never used.
+
+tier: do
+see: docs/iso.md → Voice setup
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "ui-voice")
+MODELS = os.path.join(DATA, "models")
+VENV = os.path.join(DATA, "venv")
+SYSTEM_PYTHON = "/etc/ui/voice-python/bin/python3"
+KOKORO = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+FILES = [   # (name, url, sha256, bytes): the files in use on the maintainer's machine, verified 2026-12-25
+    ("ggml-tiny.en.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin",
+     "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f", 77704715),
+    ("kokoro-v1.0.onnx", KOKORO + "kokoro-v1.0.onnx",
+     "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5", 325532387),
+    ("voices-v1.0.bin", KOKORO + "voices-v1.0.bin",
+     "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d", 28214398),
+]
+KOKORO_PIP = "kokoro-onnx==0.4.7"
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def missing():
+    """What is not there yet (a file that is there is trusted only if its size matches; install re-checks the hash)."""
+    out = [name for name, _u, _h, size in FILES
+           if not os.path.exists(os.path.join(MODELS, name)) or os.path.getsize(os.path.join(MODELS, name)) != size]
+    if not os.path.exists(os.path.join(VENV, "bin", "python3")):
+        out.append("venv")
+    return out
+
+
+def _say(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+def fetch(name, url, want, size):
+    os.makedirs(MODELS, exist_ok=True)
+    dest, part = os.path.join(MODELS, name), os.path.join(MODELS, name + ".part")
+    h, got, last = hashlib.sha256(), 0, -1
+    with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
+        for block in iter(lambda: r.read(1 << 20), b""):
+            f.write(block)
+            h.update(block)
+            got += len(block)
+            if (pct := min(99, int(100 * got / size))) != last:
+                last = pct
+                _say(step=name, percent=pct)
+    if h.hexdigest() != want:
+        os.remove(part)
+        raise RuntimeError(f"{name} did not match its checksum; deleted")
+    os.replace(part, dest)
+    _say(step=name, percent=100)
+
+
+def install():
+    todo = missing()
+    try:
+        for name, url, sha, size in FILES:
+            if name in todo:
+                fetch(name, url, sha, size)
+        if "venv" in todo:
+            _say(step="venv", percent=0)
+            subprocess.run([SYSTEM_PYTHON, "-m", "venv", "--system-site-packages", VENV], check=True, capture_output=True, timeout=300)
+            subprocess.run([os.path.join(VENV, "bin", "pip"), "install", "--quiet", KOKORO_PIP], check=True, capture_output=True, timeout=900)
+            _say(step="venv", percent=100)
+        subprocess.run(["systemctl", "--user", "restart", "ui-voiced"], capture_output=True, timeout=30)
+        _say(done=True)
+        return 0
+    except Exception as e:   # noqa: BLE001 — said in words, once
+        offline = any(w in str(e).lower() for w in ("urlopen", "name resolution", "network", "timed out", "connection", "temporary failure"))
+        _say(error="No internet connection: try again when you are online" if offline else f"{type(e).__name__}: {e}")
+        return 1
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    if cmd == "status":
+        m = missing()
+        if "--json" in argv:
+            print(json.dumps({"installed": not m, "missing": m}))
+        else:
+            print("voice installed" if not m else "voice not set up: missing " + ", ".join(m))
+        return 0
+    if cmd == "install":
+        return install()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

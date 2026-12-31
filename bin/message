@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""message — the one front door for a message to a task or a session (docs/orchestration.md → Session registry, stage 4).
+
+  message send TARGET TEXT [--urgent] [--from WHO] [--task ID] [--model M] [--why TEXT] [--json]
+      TARGET is task:ID, session:ID or thread:ACCOUNT. The message is written to the inbox first; then it goes the
+      way the target takes it (each surface keeps its own way in, the caller no longer chooses):
+      - a persistent thread (or a session the registry says is one): typed into its tmux thread (claude-session send)
+        when its turn has ended; while it is mid-turn the message is QUEUED and typed in at the end of that turn (the
+        Stop hook runs `message deliver`). --urgent types it at once: a deliberate act, never the default
+      - a task with a live session on it: that session (registry `task`), the same way
+      - a task with no live session: HELD in the task's inbox. No session is started by a message: a hand-off
+        (`handoff TASK`) is the act that starts work, and it picks the account from usage and sends its brief here
+      - an agent conversation (the Assistant, `agent ask`): a new turn in it through the agent's socket, queued while it is
+        mid-turn (the timer delivers); a task whose conversation is the agent's (`handoff` to a local or free model)
+      - a coding job takes no messages (it asks its questions as cards): HELD, with that said
+      - a desktop-app or CLI session can't be typed into: HELD for it; it reads it with `message inbox --session ID`
+        (`planner start TASK` also prints what is held for the task)
+      Every message keeps how it was delivered. Who may send: the owner and Claude, and the local agent with the owner's OK on
+      each call (`do` tier; decided 2026-12-23).
+  message deliver [--session ID] [--task ID]
+      the queue's pass (also every minute, message-deliver.timer): every queued or held message whose target can now take it is delivered, one per thread per pass
+      (the next goes at the next turn end). Run by the Stop hook (claude-state) and by the timer. Keys a thread swallowed are
+      retried; after 5 tries the message fails and the owner is notified (a thread at a prompt just waits)
+  message inbox [--session ID] [--task ID] [--take] [--json]
+      what is waiting for a session or task (a session's includes its task's); --take marks them read by it
+  message ls [--all] [--json]     the inbox, a line each as a ref (`message:ID "text"`, so a reply that quotes it shows chips): waiting messages (--all: delivered and failed ones of the last 7 days too)
+  message show ID [--json]        one message with how it went
+  message cancel ID               drop a message that has not been delivered
+tier: do
+tier read: ls, show, inbox
+card ls: messages
+run-by: handoff, the planner's Send to Claude, the bar's Claude prompt (ask-claude, voice-claude), the owner, Claude
+see: docs/orchestration.md → Session registry
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts: ~/.config/hull/accounts.toml
+BIN = HOME / ".local" / "bin"
+APPS = HOME / ".config" / "ui" / "apps"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state")
+DIR = Path(os.environ.get("MESSAGE_DIR") or STATE / "messages")
+THREAD_IDS = STATE / "claude-session"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+REGISTRY = RUNTIME / "sessions"
+KEEP_DAYS = 7
+MAX_TRIES = 5   # keys the thread swallowed, tried again each pass; then failed
+ACCOUNTS = tuple(acct.keys())
+OPEN = ("held", "queued")           # not delivered yet
+TARGET = re.compile(r"^(task|session|thread):([A-Za-z0-9_-]+)$")
+
+
+def exe(name):
+    for c in (BIN / name, APPS / name):
+        if c.exists():
+            return str(c)
+    return shutil.which(name) or name
+
+
+def run(*cmd, **kw):
+    return subprocess.run([exe(cmd[0]), *cmd[1:]], capture_output=True, text=True, timeout=kw.pop("timeout", 30), **kw)
+
+
+def _sessions():
+    """bin/sessions as a module: its registry reader applies the expiry rule (a working record gone quiet is idle)."""
+    here = Path(__file__).resolve().parent / "sessions"
+    loader = importlib.machinery.SourceFileLoader("sessions_cmd", str(here))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sessions_cmd", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def stamp(t=None):
+    return (t or now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def live(at=None):
+    """The live Claude sessions the hooks record, newest first (expiry applied)."""
+    try:
+        return _sessions().registry(at or now(), REGISTRY)
+    except Exception:   # a registry that can't be read is a registry with nothing in it
+        return []
+
+
+# ---- the inbox: one JSON file a message ----
+
+def path(mid):
+    return DIR / f"{mid}.json"
+
+
+def save(m):
+    DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DIR / f".{m['id']}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(m, indent=1))
+    os.replace(tmp, path(m["id"]))
+
+
+def load_all():
+    out = []
+    for f in DIR.glob("*.json"):
+        try:
+            m = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict) and m.get("id"):
+            out.append(m)
+    return sorted(out, key=lambda m: (m.get("seq", 0), m.get("at", ""), m["id"]))   # seq: two sent in one second keep their order
+
+
+class lock:
+    """One writer at a time (a send and the Stop hook's deliver can meet)."""
+    def __enter__(self):
+        DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(DIR / ".lock", "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def prune(at=None):
+    cut = (at or now()) - dt.timedelta(days=KEEP_DAYS)
+    for m in load_all():
+        if m["state"] not in OPEN:
+            try:
+                if dt.datetime.fromisoformat(m.get("doneAt", m["at"]).replace("Z", "+00:00")) < cut:
+                    path(m["id"]).unlink()
+            except (ValueError, OSError):
+                pass
+
+
+# ---- where a message goes ----
+
+def thread_session(acc):
+    try:
+        return (THREAD_IDS / f"{acc}.id").read_text().strip()
+    except OSError:
+        return None
+
+
+def agent_rows(at=None):
+    """The agent's own conversations (the Assistant, agent ask) and coding jobs of the last month, as `sessions` reads them."""
+    try:
+        mod, t = _sessions(), at or now()
+        return [*mod.agent_sessions(60 * 24 * 30, t), *mod.job_sessions(60 * 24 * 30, t)]
+    except Exception:
+        return []
+
+
+def resolve(target, rows, agents=()):
+    """target → {route: thread|agent|inbox, account?, sid?, cid?, busy, label}. rows: the live registry; agents: the
+    agent's conversations and jobs (agent_rows)."""
+    m = TARGET.match(target or "")
+    if not m:
+        raise ValueError(f"message: target is task:ID, session:ID or thread:{"|".join(ACCOUNTS)}, not {target!r}")
+    kind, ident = m.groups()
+    by_id = {r["id"]: r for r in rows}
+    if kind == "thread":
+        if ident not in ACCOUNTS:
+            raise ValueError(f"message: no thread {ident!r} ({" or ".join(ACCOUNTS)})")
+        sid = thread_session(ident)
+        r = by_id.get(sid or "")
+        return {"route": "thread", "account": ident, "sid": sid, "busy": bool(r and r.get("state") == "working"),
+                "label": f"thread:{ident}"}
+    if kind == "session":
+        hits = [r for r in [*rows, *agents] if r["id"].startswith(ident)]
+        if len(hits) != 1:
+            raise ValueError(f"message: {'no live session' if not hits else 'several sessions'} match {ident!r} (message ls; sessions ls)")
+        return from_session(hits[0])
+    key = ident[:8]
+    hits = [r for r in rows if (r.get("task") or "").startswith(key) and key]
+    hits += [r for r in agents if r["kind"] == "agent" and (r.get("task") or "").startswith(key) and key and r["state"] == "working"]
+    if not hits:   # an agent conversation on the task that is not mid-turn can still take a new turn: the latest one
+        hits = sorted([r for r in agents if r["kind"] == "agent" and (r.get("task") or "").startswith(key) and key],
+                      key=lambda r: r.get("lastAt", ""), reverse=True)[:1]
+    if not hits:
+        return {"route": "inbox", "busy": False, "label": f"task:{key}'s inbox", "why": "no live session is on the task"}
+    # a thread or a conversation can be sent to; a desktop session only reads its inbox
+    hits.sort(key=lambda r: (bool(r.get("thread")) or r["kind"] == "agent", r.get("lastAt", "")), reverse=True)
+    return from_session(hits[0])
+
+
+def from_session(r):
+    if r.get("kind") == "agent":   # a conversation takes a new turn
+        return {"route": "agent", "cid": r["id"], "busy": r.get("state") == "working", "label": f"session:{r['id'][:8]}"}
+    if r.get("kind") == "job":
+        return {"route": "inbox", "busy": False, "sid": r["id"], "label": f"session:{r['id'][:8]}'s inbox",
+                "why": "a coding job takes no messages; it asks its own questions as cards in its conversation"}
+    if r.get("thread") in ACCOUNTS:
+        return {"route": "thread", "account": r["thread"], "sid": r["id"], "busy": r.get("state") == "working",
+                "label": f"thread:{r['thread']}"}
+    return {"route": "inbox", "busy": False, "sid": r["id"], "label": f"session:{r['id'][:8]}'s inbox",
+            "why": "a desktop or CLI session can't be typed into; it reads it with `message inbox`"}
+
+
+TMUX = {a.key: a.tmux for a in acct.ACCOUNTS}
+
+
+def landed(acc, text, wait=8.0):
+    """Did the thread take it? Its screen shows the start of the text within a few seconds (typing returns 0 even when the
+    thread swallowed the keys: 2026-12-23, a message right after /model was lost)."""
+    want = " ".join(text.split())[:40]
+    end = time.time() + wait
+    while True:
+        p = subprocess.run(["tmux", "capture-pane", "-p", "-t", f"={TMUX[acc]}:", "-S", "-300"], capture_output=True, text=True)
+        if want in " ".join(p.stdout.split()):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.5)
+
+
+def type_into(acc, m):
+    p = run("claude-session", "--account", acc, *(["--model", m["model"]] if m.get("model") else []), "send", m["text"])
+    if p.returncode:
+        return False, (p.stderr or p.stdout).strip()[:200], False
+    if not landed(acc, m["text"]):
+        return False, "typed, but the thread's screen never showed it (the keys were lost); it stays queued", True
+    return True, "", False
+
+
+AGENT_SOCK = RUNTIME / "agent.sock"
+
+
+def ask_agent(cid, text):
+    """A new turn in an agent conversation, through the agent's socket (the service goes on with it after we leave, as
+    handoff's turns do). → (ok, why)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX) as c:
+            c.settimeout(30)
+            c.connect(str(AGENT_SOCK))
+            c.sendall((json.dumps({"op": "send", "text": text, "conversation": cid}) + "\n").encode())
+            buf = b""
+            while True:
+                chunk = c.recv(65536)
+                if not chunk:
+                    return False, "the agent closed without starting the turn"
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    ev = json.loads(line)
+                    if ev.get("event") == "conversation":
+                        return True, ""
+                    if ev.get("event") == "error":
+                        return False, str(ev.get("message"))[:200]
+    except (OSError, ValueError) as err:
+        return False, f"the agent didn't take it: {err}"
+
+
+def deliver_one(m, rows, used=None, agents=()):
+    """Try to deliver m (mutates it). `used`: the threads already typed into in this pass (one message each)."""
+    try:
+        r = resolve(m["to"], rows, agents)
+    except ValueError as err:
+        m.update(state="held", note=str(err).removeprefix("message: "))
+        return m
+    m["route"] = r["label"]
+    if r["route"] == "inbox":
+        m.update(state="held", note=r["why"])
+        return m
+    if r["route"] == "agent":
+        if r["cid"] in (used or ()):
+            m.update(state="queued", note=f"{r['label']} already took one this pass: the next goes on the next one")
+            return m
+        if r["busy"] and not m.get("urgent"):
+            m.update(state="queued", note=f"{r['label']} is mid-turn: it goes in when the turn ends")
+            return m
+        ok, why = ask_agent(r["cid"], m["text"])
+        if not ok:
+            m.update(state="queued", note=f"not sent to {r['label']}: {why}", tries=m.get("tries", 0) + 1)
+            if m["tries"] >= MAX_TRIES:
+                m.update(state="failed", doneAt=stamp(), note=f"{r['label']} never took it ({why})")
+                run("ui-notify", "--app", "Claude", "--title", "A message was not delivered", "--body", f"to {m['to']}: {m['text'][:80]}")
+            return m
+        if used is not None:
+            used.add(r["cid"])
+        m.update(state="delivered", doneAt=stamp(), how=f"a new turn in {r['label']} (the agent's conversation)" + (" (urgent: mid-turn)" if r["busy"] else ""), note=None)
+        return m
+    if used is not None and r["account"] in used:
+        m.update(state="queued", note=f"{r['label']} already took one this pass: the next goes at its next turn end")
+        return m
+    if r["busy"] and not m.get("urgent"):
+        m.update(state="queued", note=f"{r['label']} is mid-turn: typed in when its turn ends")
+        return m
+    ok, why, lost = type_into(r["account"], m)
+    if not ok:
+        # a thread at a prompt for the owner just waits (retried every pass, no count); keys that were lost count, and
+        # after MAX_TRIES it is failed, with a notification: something is wrong with the thread, not a wait
+        tries = m.get("tries", 0) + (1 if lost else 0)
+        m.update(state="queued", note=f"not typed into {r['label']}: {why}", tries=tries)
+        if tries >= MAX_TRIES:
+            m.update(state="failed", doneAt=stamp(), note=f"not seen on {r['label']}'s screen after {tries} tries")
+            run("ui-notify", "--app", "Claude", "--title", "A message was not delivered",
+                "--body", f"to {m['to']}: {m['text'][:80]}")
+        return m
+    if used is not None:
+        used.add(r["account"])
+    m.update(state="delivered", doneAt=stamp(), how=f"typed into {r['label']}" + (" (urgent: mid-turn)" if r["busy"] else ""), note=None)
+    task = m.get("task") or (TARGET.match(m["to"]).group(2) if m["to"].startswith("task:") else None)
+    sid = r.get("sid") or thread_session(r["account"])
+    if task and sid:   # the thread works on it from now: its registry record says so (the planner's chip reads it)
+        run("planner", "link-session", task, sid)
+    return m
+
+
+def send(target, text, urgent=False, frm="owner", task=None, model=None, why=None, at=None):
+    text = " ".join(text.split())   # one line: a newline would press Enter mid-message
+    if not text:
+        raise ValueError("message: nothing to send")
+    m = {"id": secrets.token_hex(4), "at": stamp(at), "seq": time.time_ns(), "to": target, "from": frm, "text": text, "state": "held"}
+    for k, v in (("urgent", urgent or None), ("task", task), ("model", model), ("why", why)):
+        if v:
+            m[k] = v
+    with lock():
+        rows, agents = live(at), agent_rows(at)
+        resolve(target, rows, agents)   # a target that is nothing (a bad kind, an unknown or ambiguous session) is an error, not a held message
+        deliver_one(m, rows, agents=agents)
+        save(m)
+    return m
+
+
+def deliver(session=None, task=None, at=None):
+    """The queue's pass. Returns the messages it delivered."""
+    done = []
+    with lock():
+        if not any(m["state"] in OPEN for m in load_all()):
+            prune(at)
+            return done   # the timer runs this every minute: with an empty inbox it reads nothing else
+        rows, agents = live(at), agent_rows(at)
+        used = set()
+        for m in load_all():
+            if m["state"] not in OPEN:
+                continue
+            tgt = m["to"]
+            if session and not (tgt.startswith("session:") and session.startswith(tgt.split(":", 1)[1])
+                                or tgt.startswith("thread:") and any(r["id"].startswith(session) and r.get("thread") == tgt.split(":", 1)[1] for r in rows)
+                                or tgt.startswith("task:") and any(r["id"].startswith(session) and (r.get("task") or "").startswith(tgt.split(":", 1)[1][:8]) for r in rows)):
+                continue
+            if task and not (m.get("task", "").startswith(task[:8]) or tgt == f"task:{task}" or tgt.startswith(f"task:{task[:8]}")):
+                continue
+            before = m["state"]
+            deliver_one(m, rows, used, agents)
+            save(m)
+            if m["state"] == "delivered" and before != "delivered":
+                done.append(m)
+        prune(at)
+    return done
+
+
+def waiting_for(session=None, task=None, rows=None):
+    """Held or queued messages for a session (its own and its task's) or a task."""
+    rows = live() if rows is None else rows
+    ids, tasks = set(), set()
+    if session:
+        hit = [r for r in rows if r["id"].startswith(session)]
+        for r in hit:
+            ids.add(r["id"])
+            if r.get("task"):
+                tasks.add(r["task"][:8])
+        if not hit:
+            ids.add(session)
+    if task:
+        tasks.add(task[:8])
+    out = []
+    for m in load_all():
+        if m["state"] not in OPEN:
+            continue
+        kind, _, ident = m["to"].partition(":")
+        if (kind == "session" and any(i.startswith(ident) for i in ids)) or (kind == "task" and ident[:8] in tasks) \
+                or (m.get("task") and m["task"][:8] in tasks):
+            out.append(m)
+    return out
+
+
+def take(msgs, who):
+    """Mark read by a session. Only held ones: a queued message is typed into its thread, not read from the inbox."""
+    with lock():
+        for m in (m for m in msgs if m["state"] == "held"):
+            m.update(state="delivered", doneAt=stamp(), how=f"read by session:{who[:8]}" if who else "read from the inbox", note=None)
+            save(m)
+
+
+def ago(iso):
+    try:
+        s = (now() - dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds()
+    except ValueError:
+        return "?"
+    return f"{int(s)}s" if s < 90 else f"{int(s // 60)}m" if s < 5400 else f"{int(s // 3600)}h" if s < 172800 else f"{int(s // 86400)}d"
+
+
+def line(m):
+    extra = f"  ({m['how']})" if m.get("how") else f"  ({m['note']})" if m.get("note") else ""
+    text = m["text"][:80].replace('"', "'")
+    return f'message:{m["id"]} "{text}"  {m["state"]} {ago(m["at"])}  {m["from"]} → {m["to"]}{extra}'   # a ref: a reply that quotes it gets a chip
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="message", description="one front door for a message to a task or session")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send")
+    s.add_argument("target")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--urgent", action="store_true")
+    s.add_argument("--from", dest="frm", default=os.environ.get("MESSAGE_FROM", "owner"))
+    s.add_argument("--task")
+    s.add_argument("--model")
+    s.add_argument("--why")
+    s.add_argument("--json", action="store_true")
+    d = sub.add_parser("deliver")
+    d.add_argument("--session")
+    d.add_argument("--task")
+    i = sub.add_parser("inbox")
+    i.add_argument("--session")
+    i.add_argument("--task")
+    i.add_argument("--take", action="store_true")
+    i.add_argument("--json", action="store_true")
+    ls = sub.add_parser("ls")
+    ls.add_argument("--all", action="store_true")
+    ls.add_argument("--json", action="store_true")
+    sh = sub.add_parser("show")
+    sh.add_argument("id")
+    sh.add_argument("--json", action="store_true")
+    c = sub.add_parser("cancel")
+    c.add_argument("id")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "send":
+        try:
+            m = send(a.target, " ".join(a.text), a.urgent, a.frm, a.task, a.model, a.why)
+        except ValueError as err:
+            print(err, file=sys.stderr)
+            return 2
+        if a.json:
+            print(json.dumps(m, indent=1))
+        else:
+            print(f"message:{m['id']} {m['state']}: " + (m.get("how") or m.get("note") or ""))
+        return 0
+    if a.cmd == "deliver":
+        for m in deliver(a.session, a.task):
+            print(line(m))
+        return 0
+    if a.cmd == "inbox":
+        if not (a.session or a.task):
+            print("message inbox: --session ID or --task ID", file=sys.stderr)
+            return 2
+        msgs = waiting_for(a.session, a.task)
+        if a.take:
+            msgs = [m for m in msgs if m["state"] == "held"]
+            take(msgs, a.session or "")
+        if a.json:
+            print(json.dumps(msgs, indent=1))
+        else:
+            for m in msgs:
+                print(f"{m['from']} → {m['to']}  {ago(m['at'])} ago: {m['text']}")
+        return 0
+    if a.cmd == "ls":
+        msgs = [m for m in load_all() if a.all or m["state"] in OPEN]
+        if a.json:
+            print(json.dumps(msgs, indent=1))
+        else:
+            for m in msgs:
+                print(line(m))
+        return 0
+    hits = [m for m in load_all() if m["id"].startswith(a.id)]
+    if len(hits) != 1:
+        print(f"message: {'no message' if not hits else 'several messages'} match {a.id!r}", file=sys.stderr)
+        return 2
+    m = hits[0]
+    if a.cmd == "show":
+        print(json.dumps(m, indent=1) if a.json else line(m))
+        return 0
+    if m["state"] not in OPEN:
+        print(f"message: {m['id']} was already {m['state']}", file=sys.stderr)
+        return 1
+    path(m["id"]).unlink()
+    print(f"message:{m['id']} cancelled")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

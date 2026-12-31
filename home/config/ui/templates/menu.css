@@ -1,0 +1,35 @@
+/* the drop-down menus (ui/apps/menu): the window tabs' block language. The + tab grows into a header and a
+   panel drops from it, all in the block colour; text and icons are cut out of it (drawn in the strip colour);
+   the row under the pointer is a plain rectangle lit like a hovered x. */
+:root {
+  --slant: ${tabs_slant}; --radius: ${tabs_radius}; --tab-h: ${layout_tab_height}; --width: ${tabs_max_width};
+  --row-h: ${layout_tab_height};
+  --block: $color_border; --lit: $color_focus; --cut: $color_desktop;
+  --cut-dim: color-mix(in srgb, $color_desktop 55%, $color_border);
+}
+html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden;
+  user-select: none; -webkit-user-select: none; cursor: default; }
+* { box-sizing: border-box; font-family: "$font_ui", sans-serif; font-size: ${font_size_tab}px; }
+#shape { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#body { fill: var(--block); }
+#hot { fill: var(--lit); }
+#head, #list { position: fixed; display: none; }
+#head { align-items: center; gap: 8px; color: var(--cut); font-weight: 600; white-space: nowrap; overflow: hidden; }
+#close { width: 16px; height: 16px; flex: none; position: relative; transition: transform 160ms cubic-bezier(.2,.8,.2,1); }
+#close::before, #close::after { content: ""; position: absolute; left: 1px; right: 1px; top: 7px; height: 2px;
+  border-radius: 1px; background: var(--cut); }
+#close::after { transform: rotate(90deg); }
+body.open #close { transform: rotate(45deg); }        /* the + turns into an x: click it (or outside) to close */
+#query:empty::before { content: attr(data-placeholder); color: var(--cut-dim); font-weight: 400; }
+#list { overflow-y: auto; scrollbar-width: none; }
+.row { height: calc(var(--row-h) * 1px); display: flex; align-items: center; gap: 9px; padding: 0 16px;
+  color: var(--cut); white-space: nowrap; transition: opacity 120ms ease; }
+.row .ico { width: 16px; height: 16px; flex: none; background: currentColor;
+  -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+  -webkit-mask-position: center; mask-position: center; mask-mode: luminance; }
+.row .ico.none { background: transparent; }
+.row .ico.svg, .row .ico.svg .ico { background: none; -webkit-mask: none; mask: none; }   /* icons/menu: inline SVG,
+  drawn by its own fill (the inner <svg> is .ico too, so it must not get the PNG-mask square) */
+.row .ico.svg { font-size: 16px; display: flex; }
+.row.off { color: var(--cut-dim); }                    /* a single-window app that is already open: can't pick */
+.row.off .note { margin-left: auto; font-size: 0.85em; }

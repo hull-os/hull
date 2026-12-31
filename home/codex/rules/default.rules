@@ -1,0 +1,32 @@
+# Codex execution rules (Starlark; docs/iso.md → Per-harness setup). The strictest matching decision wins:
+# forbidden > prompt > allow. Mirrors the deny list of Claude Code here (home/claude/settings.json). Check a rule with
+#   codex execpolicy check --rules ~/.codex/rules/default.rules -- <command>
+
+# Never run: the system is rebuilt only through sysbuild (it builds, checks, switches and rolls back on failure).
+prefix_rule(pattern = ["nixos-rebuild"], decision = "forbidden",
+    justification = "Use `sysbuild request` instead: it checks the build and rolls back if the new system fails.",
+    match = ["nixos-rebuild switch"], not_match = ["sysbuild request --wait"])
+prefix_rule(pattern = ["sudo", "nixos-rebuild"], decision = "forbidden",
+    justification = "Use `sysbuild request` instead.", match = ["sudo nixos-rebuild switch"])
+prefix_rule(pattern = ["sudo", "-n", "nixos-rebuild"], decision = "forbidden",
+    justification = "Use `sysbuild request` instead.", match = ["sudo -n nixos-rebuild switch"])
+
+# Approving an assistant's own action is the person's job, never the assistant's.
+prefix_rule(pattern = ["agentd", "approve"], decision = "forbidden",
+    justification = "Approvals are made by the person, not by an assistant.", match = ["agentd approve 12"])
+
+# Changes that apply to the whole system or leave this machine: always ask first.
+prefix_rule(pattern = ["sysbuild", "request"], decision = "prompt",
+    justification = "This builds and switches the running system.", match = ["sysbuild request --wait"])
+prefix_rule(pattern = ["sysbuild", ["rollback", "update"]], decision = "prompt",
+    justification = "This changes the running system.", match = ["sysbuild rollback", "sysbuild update --channel stable"])
+prefix_rule(pattern = ["git", "push"], decision = "prompt",
+    justification = "Pushing publishes commits.", match = ["git push origin main"])
+prefix_rule(pattern = ["sudo"], decision = "prompt",
+    justification = "Runs with full system rights.", match = ["sudo systemctl restart greetd"])
+
+# Reading the state of the system is always fine.
+prefix_rule(pattern = ["system-check"], decision = "allow", match = ["system-check"])
+prefix_rule(pattern = ["planner", ["ls", "next", "show", "agenda"]], decision = "allow",
+    match = ["planner next", "planner show 4aad5605"])
+prefix_rule(pattern = ["usage", ["now", "spent", "predict", "pick"]], decision = "allow", match = ["usage now"])

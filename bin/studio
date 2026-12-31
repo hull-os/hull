@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""studio — the Studio app's projects: the edits open in its video editor, as refs (a rendered video FILE: `files find NAME --kind video`).
+
+  studio ls [--json]          every project, newest change first; a line is `video:ID "Title"` (a ref, so a reply that
+                              quotes it shows chips) then its format, song and clips
+  studio show ID [--json]     one project: format, song, tracks and clips, open notes, its last render (from the backend)
+  studio open ID              open Studio at that project (a running window comes forward and goes there)
+
+A project is a video: one JSON file in the checkout's studio/src/videos/ (STUDIO_HARNESS_ROOT, default
+~/GitHub/Production-studio-harness), read here directly, so a list works while the backend is down; the render state is
+the backend's (studio-harness-server, 127.0.0.1:3200), left out when it isn't running.
+One shape (@chris/ui VideoData): id, title, width, height, fps, aspect, song, beats, tracks, clips, notes (open ones),
+updated (the file's time), render: the same state Studio's project list shows ({status: running | done | failed,
+progress, output, at, stale: the project changed after that render}), from the backend's list (its render jobs) when it
+runs, else from the newest render file in studio/out/ (`ID.mp4|mov` or `ID-YYYYMMDD-HHMM.ext`); left out when never rendered.
+tier: read
+tier do: open
+card ls: videos
+run-by: ref (the video kind), the local agent, Claude
+see: docs/apps.md → Production Studio Harness
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from math import gcd
+from pathlib import Path
+
+ROOT = Path(os.environ.get("STUDIO_HARNESS_ROOT", Path.home() / "GitHub/Production-studio-harness"))
+VIDEOS = ROOT / "studio/src/videos"
+API = os.environ.get("STUDIO_URL", "http://127.0.0.1:3200")
+ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def aspect(w: int, h: int) -> str:
+    if not w or not h:
+        return ""
+    g = gcd(w, h)
+    return f"{w // g}:{h // g}"
+
+
+def summary(path: Path) -> dict | None:
+    """One project file as the shape a chip, its hover card and a row draw; None for a file that isn't a v2 project."""
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("version") != 2:
+        return None
+    tracks = d.get("tracks") or []
+    src = (d.get("audio") or {}).get("src") or ""
+    w, h = int(d.get("width") or 0), int(d.get("height") or 0)
+    rec = {
+        "id": path.stem, "title": d.get("title") or path.stem, "width": w, "height": h, "fps": d.get("fps"),
+        "aspect": aspect(w, h), "song": Path(src).stem if src else None, "beats": d.get("lengthBeats"),
+        "tracks": len(tracks), "clips": sum(len(t.get("clips") or []) for t in tracks),
+        "notes": sum(1 for n in d.get("notes") or [] if not n.get("done")),
+        "updated": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
+    }
+    return {k: v for k, v in rec.items() if v not in (None, "")}
+
+
+def projects() -> list[dict]:
+    out = [s for p in VIDEOS.glob("*.json") if (s := summary(p))]
+    return sorted(out, key=lambda s: s["updated"], reverse=True)
+
+
+def find(id_: str) -> dict | None:
+    if not ID.match(id_):
+        return None
+    p = VIDEOS / f"{id_}.json"
+    if p.is_file():
+        return summary(p)
+    # a prefix is enough when it names one project (like a task's 8 characters)
+    hits = [s for s in projects() if s["id"].startswith(id_)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def backend_renders() -> dict[str, dict] | None:
+    """{id: render} from the backend's project list (it knows the render jobs since it started); None when it isn't up."""
+    req = urllib.request.Request(f"{API}/api/projects", headers={"x-studio": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            got = json.load(r)
+    except (OSError, ValueError):
+        return None
+    return {p["id"]: p["render"] for p in got if isinstance(p, dict) and p.get("id") and p.get("render")} if isinstance(got, list) else None
+
+
+def disk_render(id_: str) -> dict | None:
+    """The newest render file of this project in studio/out/ (Studio's own rule, editor/server/api.ts renderState)."""
+    out, mine = ROOT / "studio/out", re.compile(rf"^{re.escape(id_)}(-\d{{8}}-\d{{4}})?\.(mp4|mov)$")
+    files = [f for f in out.iterdir() if mine.match(f.name)] if out.is_dir() else []
+    if not files:
+        return None
+    f = max(files, key=lambda x: x.stat().st_mtime)
+    at = f.stat().st_mtime
+    return {"status": "done", "output": f"out/{f.name}", "at": datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds"),
+            "stale": (VIDEOS / f"{id_}.json").stat().st_mtime > at + 1}
+
+
+def with_renders(got: list[dict]) -> list[dict]:
+    live = backend_renders()
+    for s in got:
+        r = (live or {}).get(s["id"]) or disk_render(s["id"])   # a backend from before render states: the files
+        if r:
+            s["render"] = r
+    return got
+
+
+def line(s: dict) -> str:
+    r = s.get("render") or {}
+    rendered = {"running": f"rendering {r.get('progress') or ''}".strip(), "failed": "render failed",
+                "done": "rendered" + (", changed since" if r.get("stale") else "")}.get(r.get("status"))
+    bits = [s.get("aspect"), s.get("song"), f"{s.get('clips', 0)} clips", rendered] + ([f"{s['notes']} open note" + ("s" if s["notes"] > 1 else "")] if s.get("notes") else [])
+    return f'video:{s["id"]} {json.dumps(s["title"], ensure_ascii=False)}  ' + " · ".join(b for b in bits if b)
+
+
+def cmd_ls(a):
+    got = with_renders(projects())
+    if a.json:
+        print(json.dumps(got, ensure_ascii=False))
+    elif not got:
+        print(f"no Studio projects in {VIDEOS}")
+    else:
+        print("\n".join(line(s) for s in got))
+    return 0
+
+
+def cmd_show(a):
+    s = find(a.id)
+    if not s:
+        print(json.dumps(None) if a.json else f"studio: no project {a.id!r} (studio ls)", file=sys.stdout if a.json else sys.stderr)
+        return 1
+    with_renders([s])
+    if a.json:
+        print(json.dumps(s, ensure_ascii=False))
+        return 0
+    print(line(s))
+    print(f"  {s.get('width')}×{s.get('height')} @ {s.get('fps')} fps · {s.get('beats', '?')} beats · {s['tracks']} tracks · updated {s['updated']}")
+    if r := s.get("render"):
+        print(f"  last render: {r['status']}" + (f" {r['progress']}" if r.get("progress") else "") + (f" ({r['output']}, {r['at']})" if r.get("output") else "")
+              + (" — the project changed since" if r.get("stale") else ""))
+    return 0
+
+
+def cmd_open(a):
+    s = find(a.id)
+    if not s:
+        sys.exit(f"studio: no project {a.id!r} (studio ls)")
+    ui = str(Path.home() / ".local/bin/ui-window")
+    return subprocess.run([ui, "open", "studio", "--at", s["id"]]).returncode
+
+
+def main():
+    p = argparse.ArgumentParser(prog="studio", description="the Studio app's projects (videos), as refs")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("ls", help="every project")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    s = sub.add_parser("show", help="one project")
+    s.add_argument("id")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("open", help="open Studio at a project")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_open)
+    a = p.parse_args()
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

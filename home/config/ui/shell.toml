@@ -1,0 +1,65 @@
+# The shell tool's read-only allowlist (docs/local-agent.md → The shell tool). A command the agent gives the shell
+# tool runs at once only when it is a pipeline (`|` only) of these programs, each obeying its rules, with no
+# redirection, no `;` `&&` `$(…)` backticks or variables, and no never-read path. Anything else is tier apply: shown
+# to the owner and run (by bash) only when approved. Programs are taken from the system (/run/current-system/sw/bin),
+# never from ~/.local/bin or a path.
+#
+# Per program (all optional):
+#   subcommands = [...]   the first argument that isn't a flag must be one of these (git: after -C DIR)
+#   deny = [...]          flags or words that make it write, run things or read a list of files: a token equal to
+#                         one, or `--flag=…`; a one-letter flag also inside a bundle (`-r` catches `-rn`)
+#   max_args = N          at most N arguments that aren't flags (hostname: 0, so it can't set the name)
+
+[programs]
+ls = {}
+cat = {}
+head = {}
+tail = {}
+wc = { deny = ["--files0-from"] }
+grep = { deny = ["-r", "-R", "--recursive", "--dereference-recursive", "-d", "--directories"] }  # recursive search reads whole trees: ask
+find = { deny = ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"] }
+stat = {}
+du = {}
+df = {}
+lsblk = {}
+findmnt = {}
+free = {}
+uptime = {}
+date = { deny = ["-s", "--set"] }
+whoami = {}
+id = {}
+uname = {}
+hostname = { max_args = 0 }
+nproc = {}
+lscpu = {}
+pwd = {}
+ps = {}
+pgrep = {}
+echo = {}
+sort = { deny = ["-o", "--output", "--files0-from", "--compress-program"] }
+uniq = { max_args = 1 }  # a second name is an output file
+cut = {}
+tr = {}
+jq = {}
+diff = { deny = ["-r", "--recursive", "--to-file", "--from-file"] }
+cmp = {}
+basename = {}
+dirname = {}
+realpath = {}
+readlink = {}
+which = {}
+tree = { deny = ["-o"] }
+column = {}
+nl = {}
+tac = {}
+rev = {}
+md5sum = { deny = ["-c", "--check"] }
+sha256sum = { deny = ["-c", "--check"] }
+journalctl = { deny = ["--vacuum", "--rotate", "--flush", "--sync", "--relinquish-var", "--smart-relinquish-var", "--setup-keys", "--update-catalog"] }
+systemctl = { subcommands = ["status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files", "list-timers", "list-sockets", "show", "cat"] }
+# git: no branch/tag (a name creates one); remote only lists (its words that change things are denied)
+git = { subcommands = ["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "remote"], deny = ["-c", "--config-env", "--exec-path", "--output", "--ext-diff", "add", "rm", "remove", "rename", "set-url", "set-head", "set-branches", "prune", "update"] }
+ip = { subcommands = ["a", "addr", "address", "r", "route", "l", "link", "n", "neigh"], deny = ["add", "del", "delete", "change", "replace", "set", "flush", "-b", "-batch"] }
+ss = { deny = ["-K", "--kill"] }
+nvidia-smi = { deny = ["-r", "--gpu-reset", "-pm", "-pl", "-e", "-c", "-ac", "-rac", "-lgc", "-rgc", "-am", "-caa", "-mig", "--persistence-mode", "--power-limit"] }
+hyprctl = { subcommands = ["clients", "activewindow", "activeworkspace", "monitors", "workspaces", "devices", "version", "getoption", "configerrors", "layers", "binds", "cursorpos"] }

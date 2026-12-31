@@ -1,0 +1,4 @@
+# Words whisper should expect (names and jargon it would otherwise mishear): one or more per line, # for notes.
+# Read by ui-voiced and ui-listen each time they load whisper (docs/ui-library.md → Voice).
+sysbuild, hyprtabs, Hyprland, NixOS, Claude, planner, Assistant, agentd, Kokoro, Ollama, qwen, Groq, Gemini
+ui-theme, mono, Hull, sysadmin, OpenCode

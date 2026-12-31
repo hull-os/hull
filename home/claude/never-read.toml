@@ -1,0 +1,110 @@
+# Never read: files no agent on this machine may open, read, search or write (docs/system-map.md → Never read).
+# Paths only, never contents. `ui-map` turns each into Read() and Edit() deny rules in home/claude/settings.json
+# (Claude Code) and puts the list in the system map for the future local agent; `ui-map --check` fails while a
+# path here has no deny rule. To check a rule works, use a dummy file, never the real one.
+#
+# path: "~/" = home, "//" = from the root, "**/name" = that name in any folder. why: what's in it.
+
+[[path]]
+path = "~/.ssh/**"
+why = "SSH private keys"
+
+[[path]]
+path = "~/.gnupg/**"
+why = "GPG private keys"
+
+[[path]]
+path = "~/.local/share/keyrings/**"
+why = "GNOME keyring: saved passwords and sign-in tokens (GitHub Desktop, VS Code)"
+
+[[path]]
+path = "~/.config/gh/hosts.yml"
+why = "GitHub CLI token"
+
+[[path]]
+path = "**/.git-credentials"
+why = "git passwords and tokens in plain text"
+
+[[path]]
+path = "~/.netrc"
+why = "passwords for hosts"
+
+[[path]]
+path = "~/.npmrc"
+why = "npm registry tokens"
+
+[[path]]
+path = "~/.config/.wrangler/**"
+why = "Cloudflare (wrangler) sign-in token"
+
+[[path]]
+path = "~/.claude/.credentials.json"
+why = "Claude sign-in token"
+
+[[path]]
+path = "~/.local/share/personal-calendar/db.env"
+why = "planner's database connection string (password)"
+
+[[path]]
+path = "~/.local/share/application-harness/database.env"
+why = "application-harness database connection string (password)"
+
+[[path]]
+path = "~/.local/share/application-harness/auto-apply-profile/**"
+why = "the auto-apply browser profile: cookies and sign-ins"
+
+[[path]]
+path = "~/.local/share/agentic-browser/profile/**"
+why = "the agentic browser's profile (MCP server browser): cookies and sign-ins"
+
+[[path]]
+path = "~/.config/google-chrome/**"
+why = "Chrome profile: cookies, saved passwords, history"
+
+[[path]]
+path = "~/.config/chromium/**"
+why = "Chromium profile: cookies, saved passwords, history"
+
+[[path]]
+path = "~/.mozilla/**"
+why = "Firefox profile: cookies, saved passwords, history"
+
+[[path]]
+path = "~/GitHub/secrets-storage/**"
+why = "the secrets repo (signing keys, production secrets)"
+
+[[path]]
+path = "**/.env"
+why = "a project's secrets (.env.example is fine)"
+
+[[path]]
+path = "**/.env.local"
+why = "a project's local secrets"
+
+[[path]]
+path = "**/.env.*.local"
+why = "a project's local secrets per environment"
+
+[[path]]
+path = "**/.secrets.local"
+why = "a project's local secrets (relm and others)"
+
+[[path]]
+path = "**/.dev.vars"
+why = "Cloudflare Workers local secrets"
+
+[[path]]
+path = "**/*.pem"
+why = "private keys and certificates"
+
+[[path]]
+path = "**/*.key"
+why = "private keys (e.g. the desktop updater signing key)"
+
+[[path]]
+path = "~/.local/share/local-agent/groq.env"
+why = "the local agent's Groq API key (read only by the agent service at run time)"
+
+[[path]]
+path = "~/.local/share/local-agent/gemini.env"
+why = "the local agent's Gemini API key (read only by the agent service at run time)"

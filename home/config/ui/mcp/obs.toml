@@ -1,0 +1,32 @@
+# obs — OBS Studio: recording, streaming, scenes and sources (docs/obs.md → MCP server `obs`).
+# Every tool the server offers, with its tier and what it touches (docs/system-map.md → MCP servers). `ui-map --check`
+# asks the server for its tool list and fails on a tool missing here, or listed here but no longer offered.
+
+[server]
+command = ["/run/current-system/sw/bin/obs-mcp"]
+see = "docs/obs.md → MCP server `obs`"
+
+[tools]
+obs_status           = { tier = "read" }
+obs_scenes           = { tier = "read" }
+obs_input_kinds      = { tier = "read" }
+obs_inputs           = { tier = "read" }
+obs_source_options   = { tier = "read" }
+obs_screenshot       = { tier = "read", touches = ["screen", "camera"] }
+obs_launch           = { tier = "do" }
+obs_quit             = { tier = "do" }
+obs_setup_default    = { tier = "do", touches = ["screen"] }
+obs_scene            = { tier = "do" }
+obs_scene_item       = { tier = "do" }
+obs_remove_source    = { tier = "do" }
+obs_add_source       = { tier = "do", touches = ["screen", "mic", "camera"] }
+obs_source_settings  = { tier = "do", read = "without settings" }
+obs_audio            = { tier = "do", touches = ["mic"] }
+obs_add_window_source = { tier = "do", touches = ["screen"] }
+obs_record           = { tier = "do", read = "action status", touches = ["screen", "mic", "camera"] }
+obs_record_directory = { tier = "do", read = "without path" }
+obs_replay_buffer    = { tier = "do", read = "action status", touches = ["screen", "mic", "camera"] }
+# streaming publishes the screen, mic and any webcam source off this machine
+obs_stream           = { tier = "apply", read = "action status", touches = ["screen", "mic", "camera", "network"] }
+# any obs-websocket request, including stream keys (SetStreamServiceSettings) and starting a stream
+obs_request          = { tier = "apply", touches = ["screen", "mic", "camera", "network", "secrets"] }

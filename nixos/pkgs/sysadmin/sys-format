@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""sys-format — make a new, empty filesystem on a partition (erasing what's on it), after showing the plan.
+
+    sys-format [--dry-run] PARTITION --fs ext4|vfat [--label NAME]
+        ext4: Linux. vfat: FAT32, readable everywhere (label: up to 11 letters, stored in capitals).
+    --dry-run prints the plan (the partition, what is on it now and is erased, the exact mkfs command) and changes
+    nothing. Refused: anything on the disk the system runs from, anything mounted. PARTITION may be an image file.
+    A real partition needs root: through agentd-root.
+
+tier: apply
+tier read: --dry-run
+dry-run: sys-format --dry-run {args}
+undo: -
+see: docs/system-admin.md
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sysadmin as sa  # noqa: E402
+
+
+def run(args):
+    if "--help" in args or "-h" in args:
+        print(__doc__.strip())
+        return 0
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    target, fs, label, i = None, None, "", 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--fs", "--label") and i + 1 < len(args):
+            fs, label = (args[i + 1], label) if a == "--fs" else (fs, args[i + 1]); i += 2
+        elif not a.startswith("-") and target is None:
+            target = a; i += 1
+        else:
+            raise sa.Refused(f"don't understand {a!r} (sys-format --help)")
+    if not target or fs not in ("ext4", "vfat"):
+        raise sa.Refused("usage: sys-format [--dry-run] PARTITION --fs ext4|vfat [--label NAME]")
+    if label and not re.fullmatch(r"[A-Za-z0-9 _.-]{1,16}" if fs == "ext4" else r"[A-Za-z0-9 _-]{1,11}", label):
+        raise sa.Refused(f"label {label!r}: letters, digits, space, _ - (ext4: up to 16, vfat: up to 11)")
+    disk, part = sa.check_part(target)
+    if fs == "ext4":
+        argv = ["mkfs.ext4", "-F", "-q", *(["-L", label] if label else []), target]
+    else:
+        argv = ["mkfs.vfat", "-F", "32", *(["-n", label.upper()] if label else []), target]
+    what = target if part.get("image") else f"{target} ({sa.human(part['size'])}, on {sa.describe(disk)})"
+    now = "" if part.get("image") else f"{part.get('fstype') or 'no filesystem'}" + (f' "{part["label"]}"' if part.get("label") else "")
+    print(f"sys-format: plan for {what}")
+    if now:
+        print(f"  now: {now}")
+    print(f"  ERASES what's on it, then an empty {fs}" + (f' named "{label}"' if label else ""))
+    print("  runs: " + " ".join(argv))
+    if dry:
+        print("  (dry run: nothing changed)")
+        return 0
+    return sa.run_plan([(argv, None)], root_needed=not part.get("image"))
+
+
+sa.main(run)

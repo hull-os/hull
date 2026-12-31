@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""claude-statusline — Claude Code's status line: shows the plan limits and keeps the latest reading for Settings → Usage.
+  claude-statusline         reads the status-line JSON Claude Code sends on stdin, prints one short line
+                            ("5h 13% · week 3%"), and saves the limits to ~/.local/state/claude-usage/<org>.json
+  claude-statusline --from-screen ACCOUNT
+                            reads a CLI thread's screen on stdin (claude-session passes it); if it says the account hit
+                            a limit ("You've hit your weekly limit · resets Dec 20, 7am (America/Los_Angeles)"), saves
+                            that window as 100% used until then (cli-ACCOUNT.json): an account out of allowance never
+                            replies, so its status line never gives a reading
+
+Claude Code gives a status-line command the account's plan limits (`rate_limits.five_hour` / `seven_day`: percent
+used and reset time). Saving them is how Settings → Usage shows the CLI account's limits without ever reading a
+sign-in token. The desktop app keeps its own history (~/.config/Claude/plan-usage-history.json), so a desktop
+session's reading is not saved here. Prints nothing when there are no limits (an API key, or before the first reply).
+tier: read
+run-by: Claude Code status line (home/claude/settings.json → statusLine)
+see: docs/settings-app.md → As built
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts: ~/.config/hull/accounts.toml
+from pathlib import Path
+
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "claude-usage"
+
+
+def iso(v) -> str | None:
+    """resets_at as ISO 8601: Claude Code passes epoch seconds or a date string."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return dt.datetime.fromtimestamp(v, dt.timezone.utc).isoformat()
+    return str(v)
+
+
+MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+WINDOW = {"weekly": "seven_day", "week": "seven_day", "session": "five_hour", "5-hour": "five_hour",
+          "five-hour": "five_hour", "usage": "five_hour"}
+
+
+def limit_hit(text: str, now: dt.datetime | None = None):
+    """The limit a CLI screen says was hit → (window, resets_at ISO), or None."""
+    import re
+    from zoneinfo import ZoneInfo
+    m = None
+    for m in re.finditer(r"hit your (\S+) limit\s*·\s*resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2}),?\s+)?"
+                         r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?:\s*\(([^)]+)\))?", text):
+        pass
+    if not m:
+        return None
+    kind, mon, day, hour, minute, ampm, tz = m.groups()
+    zone = ZoneInfo(tz) if tz else dt.datetime.now().astimezone().tzinfo
+    now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(zone)
+    h = int(hour) % 12 + (12 if ampm == "pm" else 0)
+    when = now.replace(hour=h, minute=int(minute or 0), second=0, microsecond=0)
+    if mon:
+        when = when.replace(month=MONTHS[mon], day=int(day))
+        if when < now - dt.timedelta(days=1):
+            when = when.replace(year=when.year + 1)
+    elif when <= now:
+        when += dt.timedelta(days=1)
+    return WINDOW.get(kind.lower(), "five_hour"), when.astimezone(dt.timezone.utc).isoformat()
+
+
+def from_screen(account: str) -> None:
+    hit = limit_hit(sys.stdin.read())
+    if not hit:
+        return
+    window, resets = hit
+    if dt.datetime.fromisoformat(resets) <= dt.datetime.now(dt.timezone.utc):
+        return   # an old message still on the screen (or in its scrollback): that limit is over
+    path = STATE / f"cli-{account}.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = {"source": "cli", "org": None, "account": account}
+    record |= {"updated": dt.datetime.now(dt.timezone.utc).isoformat(), "from": "limit message",
+               window: {"used_percentage": 100, "resets_at": resets}}
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / f".cli-{account}.json.tmp"
+    tmp.write_text(json.dumps(record), encoding="utf-8")
+    tmp.replace(path)
+    print(f"{account}: {window} limit hit, resets {resets}")
+
+
+def main() -> None:
+    if sys.argv[1:2] == ["--from-screen"] and len(sys.argv) > 2:
+        return from_screen(sys.argv[2])
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    limits = data.get("rate_limits") or {}
+    windows = {k: {"used_percentage": v.get("used_percentage"), "resets_at": iso(v.get("resets_at"))}
+               for k, v in limits.items() if isinstance(v, dict) and k in ("five_hour", "seven_day")}
+    if not windows:
+        return
+    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli")
+    if entry == "cli":
+        # the org id when Claude Code gives it; else the claude-session account (two accounts never share a file)
+        org = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID") or f"cli-{os.environ.get('CLAUDE_ACCOUNT') or acct.DEFAULT}"
+        record = {"source": "cli", "org": None if org.startswith("cli-") else org,
+                  "account": os.environ.get("CLAUDE_ACCOUNT"),
+                  "updated": dt.datetime.now(dt.timezone.utc).isoformat(), **windows}
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            tmp = STATE / f".{org}.json.tmp"
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            tmp.replace(STATE / f"{org}.json")
+        except OSError:
+            pass  # the line still shows; Settings just keeps the older reading
+    parts = []
+    for key, name in (("five_hour", "5h"), ("seven_day", "week")):
+        pct = windows.get(key, {}).get("used_percentage")
+        if pct is not None:
+            parts.append(f"{name} {round(pct)}%")
+    print(" · ".join(parts))
+
+
+if __name__ == "__main__":
+    main()

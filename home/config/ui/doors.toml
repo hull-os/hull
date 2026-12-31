@@ -1,0 +1,6 @@
+# Outside doors: how agentd reaches an app's declared tools (defineTool in the app's help.ts) without its window.
+# An app tool whose `api` is "invoke CMD { … }" runs as: COMMAND… CMD '{"arg": …}' and prints {"ok": …} or
+# {"error": "…"}. An app without a door here has its tools listed but refused. docs/local-agent.md → Outside doors.
+
+[settings]
+command = ["settings", "--invoke"]

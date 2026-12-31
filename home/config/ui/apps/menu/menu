@@ -1,0 +1,326 @@
+#!/usr/bin/env ui-gtk-python
+"""menu — our drop-down menus (the + on a tab strip, the start button, power): one always-running process with a
+transparent full-screen GTK 4 layer-shell window per show, drawn by a WebKit page (page.html + menu.js, look from
+build/menu.css). Kept alive so a menu opens instantly. Clients (components/ui-menu) talk to it over a socket:
+
+    → {"items": [{"label", "value", "icon"?, "svg"?, "disabled"?}] | "source": "favorites", "x", "y", "anchor"?: "plus",
+       "placeholder"?}\n
+    ← {"value": "…"} or {"cancel": true}\n
+
+x, y: monitor-local px of the menu's top-left (for anchor "plus": the bottom-left of the + tab, where it meets the
+tab before it). The window covers the whole monitor, so a click anywhere outside the menu closes it (and is used
+up, as with any menu). See docs/desktop.md → Menus.
+
+tier: show
+run-by: login (hyprland.lua autostart); drawn for ui-menu
+see: docs/ui-library.md → Apps built from components
+"""
+import json
+import os
+import socket
+import threading
+import time
+import warnings
+
+import cairo
+import gi
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, WebKit  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+UI = f"{HOME}/.config/ui"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+DEBUG = bool(os.environ.get("MENU_DEBUG"))
+SOCK = os.environ.get("UI_MENU_SOCK", f"{RUNTIME}/ui-menu.sock")
+# Our own animated row icons (design-system/icons/menu: <name>.svg + icons.css), like the bar's icons/bar
+ICONS = os.environ.get("MENU_ICONS", f"{HOME}/src/design-system/icons/menu")
+
+
+def build_page():
+    page = open(f"{HERE}/page.html").read()
+    page = page.replace("/*MENU_CSS*/", open(f"{UI}/build/menu.css").read())
+    icons_css = f"{ICONS}/icons.css"
+    page = page.replace("/*ICONS_CSS*/", open(icons_css).read() if os.path.exists(icons_css) else "")
+    return page.replace("/*MENU_JS*/", open(f"{HERE}/menu.js").read())
+
+
+def svg_icon(name):
+    """icons/menu/<name>.svg markup (inlined so its CSS animations reach it), or None if there is no such icon."""
+    if not name.replace("-", "").isalnum():
+        return None
+    try:
+        return open(f"{ICONS}/{name}.svg").read()
+    except OSError:
+        return None
+
+
+def hypr(cmd):
+    """A hyprctl query straight over Hyprland's socket (no fork: this process is big, forking it is slow)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(f"{RUNTIME}/hypr/{sig}/.socket.sock")
+            s.sendall(f"j/{cmd}".encode())
+            buf = b""
+            while chunk := s.recv(65536):
+                buf += chunk
+        return json.loads(buf)
+    except (OSError, ValueError):
+        return []
+
+
+def favorites():
+    """~/.config/favorites → menu items. Line: `Name = command | window class | single` (see that file).
+    A `single` app with a window of its class open is disabled (it allows only one window)."""
+    import subprocess
+    open_classes = {c.get("class") for c in hypr("clients") if c.get("mapped")}
+    icons = f"{HOME}/.cache/hyprtabs/icons"  # the tab plugin's icon cache (ui-app-icon PNGs), shared
+    items = []
+    try:
+        lines = open(f"{HOME}/.config/favorites").read().splitlines()
+    except OSError:
+        return items
+    for line in lines:
+        if line.lstrip().startswith("#") or "=" not in line:
+            continue
+        name, rest = (p.strip() for p in line.split("=", 1))
+        cmd, cls, single = ([p.strip() for p in rest.split("|")] + ["", ""])[:3]
+        it = {"label": name, "value": cmd}
+        if cls:
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in cls)
+            png = f"{icons}/{safe}.png"
+            if os.path.exists(png):
+                it["icon"] = png
+            else:  # not seen on a tab yet: resolve it now, for next time
+                os.makedirs(icons, exist_ok=True)
+                subprocess.Popen([f"{UI}/components/ui-app-icon", cls, png, "64"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if single == "single" and cls in open_classes:
+                it["disabled"] = True
+        items.append(it)
+    return items
+
+
+def focused_monitor():
+    """The Gdk monitor the pointer / focus is on (Hyprland's focused monitor), else the first."""
+    name = next((m["name"] for m in hypr("monitors") if m.get("focused")), "")
+    ms = Gdk.Display.get_default().get_monitors()
+    for i in range(ms.get_n_items()):
+        if ms.get_item(i).get_connector() == name:
+            return ms.get_item(i)
+    return ms.get_item(0)
+
+
+class Menu:
+    def __init__(self, app):
+        self.app = app
+        self.page = build_page()
+        self.mtimes = self.sources_mtime()
+        self.conn = None  # the client waiting for this menu's answer
+        self.win = None
+        self.view = None
+        self.ready = False
+        self.queued = None
+        self.icons = {}
+        self.make_window()
+        threading.Thread(target=self.serve, daemon=True).start()
+        GLib.timeout_add_seconds(1, self.watch_sources)
+
+    # -- window
+    def make_window(self):
+        css = Gtk.CssProvider()
+        css.load_from_string("window, window.background { background: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        win = Gtk.Window(application=self.app)
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "menu")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        for e in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, e, True)
+        LayerShell.set_exclusive_zone(win, -1)  # cover the bar too
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+        ucm = WebKit.UserContentManager()
+        ucm.register_script_message_handler("menu", None)
+        ucm.connect("script-message-received::menu", self.on_message)
+        view = WebKit.WebView(user_content_manager=ucm)
+        view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+        view.get_settings().set_enable_developer_extras(bool(os.environ.get("MENU_DEBUG")))
+        view.get_settings().set_enable_write_console_messages_to_stdout(bool(os.environ.get("MENU_DEBUG")))
+        view.connect("context-menu", lambda *_: True)
+        view.load_html(self.page, "file:///")
+        win.set_child(view)
+        self.win, self.view = win, view
+        self.monitor = focused_monitor()
+        LayerShell.set_monitor(win, self.monitor)
+        # always mapped (a new layer surface takes ~200 ms to appear): transparent and click-through while idle
+        win.connect("realize", lambda *_: self.passthrough(True))
+        win.present()
+
+    def passthrough(self, idle):
+        surf = self.win.get_surface()
+        if surf:
+            surf.set_input_region(cairo.Region() if idle else None)
+        LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE if idle else LayerShell.KeyboardMode.EXCLUSIVE)
+
+    def show(self, req):
+        mon = focused_monitor()
+        if mon != self.monitor:  # another monitor: move the surface there (remap)
+            self.monitor = mon
+            self.win.set_visible(False)
+            LayerShell.set_monitor(self.win, mon)
+            self.win.present()
+        g = mon.get_geometry()
+        req["sw"], req["sh"] = g.width, g.height  # the page may not have its size yet (first show)
+        if req.get("source") == "favorites":
+            req["items"] = favorites()
+        for it in req.get("items", []):
+            if it.get("icon"):
+                it["icon"] = self.icon_url(it["icon"])
+            if it.get("svg"):
+                it["svg"] = svg_icon(it["svg"])
+        js = f"menu.open({json.dumps(req)})"
+        if self.ready:
+            self.view.evaluate_javascript(js, -1, None, None, None, None, None)
+        else:
+            self.queued = js
+        if DEBUG:
+            print(f"{time.monotonic():.3f} shown", flush=True)
+        self.passthrough(False)
+        self.view.grab_focus()
+
+    def icon_url(self, path):
+        """PNG → data: URL (the page's origin can't load file:// images), cached by path + mtime."""
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            return None
+        if key not in self.icons:
+            import base64
+            self.icons[key] = "data:image/png;base64," + base64.b64encode(open(path, "rb").read()).decode()
+        return self.icons[key]
+
+    def hide(self):
+        self.view.evaluate_javascript("menu.reset()", -1, None, None, None, None, None)
+        self.passthrough(True)
+
+    # -- page → us
+    def on_message(self, _ucm, value):
+        try:
+            msg = json.loads(value.to_string())
+        except (ValueError, AttributeError):
+            return
+        if msg.get("ready"):
+            self.ready = True
+            if self.queued:
+                self.view.evaluate_javascript(self.queued, -1, None, None, None, None, None)
+                self.queued = None
+            return
+        if "pick" in msg:
+            self.answer({"value": msg["pick"]})
+        elif msg.get("cancel"):
+            self.answer({"cancel": True})
+
+    def answer(self, reply):
+        self.hide()
+        conn, self.conn = self.conn, None
+        if conn:
+            try:
+                conn.sendall((json.dumps(reply) + "\n").encode())
+                conn.close()
+            except OSError:
+                pass
+
+    # -- clients
+    def serve(self):
+        try:
+            os.unlink(SOCK)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK)
+        srv.listen(4)
+        while True:
+            conn, _ = srv.accept()
+            buf = b""
+            while b"\n" not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if DEBUG:
+                print(f"{time.monotonic():.3f} accepted", flush=True)
+            try:
+                req = json.loads(buf.split(b"\n", 1)[0])
+            except ValueError:
+                conn.close()
+                continue
+            GLib.idle_add(self.request, conn, req)
+
+    def request(self, conn, req):
+        if DEBUG:
+            print(f"{time.monotonic():.3f} request", flush=True)
+        # a menu is open: a second request (the same button again) closes it instead (toggle)
+        if self.conn:
+            self.answer({"cancel": True})
+            conn.sendall(b'{"cancel": true}\n')
+            conn.close()
+            return False
+        self.conn = conn
+        self.show(req)
+        return False
+
+    # -- reload the page when its files change (ui-theme → ui-build rewrites menu.css)
+    def sources_mtime(self):
+        files = [f"{UI}/build/menu.css", f"{HERE}/page.html", f"{HERE}/menu.js", f"{ICONS}/icons.css"]
+        files += [f"{ICONS}/{f}" for f in sorted(os.listdir(ICONS)) if f.endswith(".svg")] if os.path.isdir(ICONS) else []
+        return [os.path.getmtime(f) if os.path.exists(f) else 0 for f in files]
+
+    def watch_sources(self):
+        m = self.sources_mtime()
+        if m != self.mtimes and not self.conn:
+            self.mtimes = m
+            try:
+                self.page = build_page()
+                self.ready = False
+                self.view.load_html(self.page, "file:///")
+            except OSError:
+                pass
+        return True
+
+
+def single_instance():
+    pidfile = os.environ.get("UI_MENU_PID", f"{RUNTIME}/menu.pid")
+    try:
+        pid = int(open(pidfile).read().strip())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            if "apps/menu/menu" in open(f"/proc/{pid}/cmdline").read():
+                raise SystemExit(0)
+    except (OSError, ValueError):
+        pass
+    open(pidfile, "w").write(str(os.getpid()))
+
+
+def main():
+    single_instance()
+    app = Gtk.Application(application_id="local.ui.menu", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    holder = {}
+
+    def activate(a):
+        a.hold()  # stay alive with no window shown
+        holder.setdefault("menu", Menu(a))
+
+    app.connect("activate", activate)
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

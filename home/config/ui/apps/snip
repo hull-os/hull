@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# snip X Y W H — the snipping tool. Run by the hyprsnip plugin when you right-drag a box
+# (global logical coords). Captures the region first (the box overlay is gone by then), then shows
+# it in a preview card (snip-preview) with Copy / Save / Save and copy attached. Esc / click outside = discard.
+# tier: do
+# touches: screen
+# run-by: hyprsnip plugin (right-drag)
+# see: docs/ui-library.md → Apps built from components
+set -u
+x=$1 y=$2 w=$3 h=$4
+tmp=$(mktemp --suffix=.png "${XDG_RUNTIME_DIR:-/tmp}/snip-XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+sleep 0.08                                   # let the compositor drop the selection overlay
+grim -g "$x,$y ${w}x$h" "$tmp" || exit 1
+
+# the preview card (image + Copy / Save / Save and copy); Esc or a click outside = discard
+choice=$("$HOME/.config/ui/apps/snip-preview" "$tmp" "$x" "$y" "$w" "$h") || exit 0
+
+dir="$HOME/Pictures/Screenshots"; out="$dir/$(date +%Y-%m-%d_%H-%M-%S).png"
+case "$choice" in
+    copy) last="${XDG_RUNTIME_DIR:-/tmp}/snip-last.png"; cp "$tmp" "$last"   # kept for the notification's preview
+          wl-copy --type image/png < "$last"
+          "$HOME/.config/ui/components/ui-notify" --title "Snip copied" --body "${w}×${h} on the clipboard" --image "$last" --replace snip ;;
+    save|both)
+          mkdir -p "$dir"; cp "$tmp" "$out"
+          [ "$choice" = both ] && wl-copy --type image/png < "$out"
+          "$HOME/.config/ui/components/ui-notify" --title "Snip saved" \
+              --body "$(basename "$out")$([ "$choice" = both ] && echo ' · copied')" --image "$out" --replace snip ;;
+esac

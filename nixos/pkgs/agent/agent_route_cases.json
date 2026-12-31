@@ -1,0 +1,210 @@
+{
+ "$comment": "Sample requests and where the router (auto) should send them: local, cloud (a free cloud model), code (a free coding agent: a free model running OpenCode; off since 2026-12-29) or claude (a planner task handed to Claude: all code work since 2026-12-29). `agent eval --routes` checks them against the live catalogue, with no model. A request marked private must never go to the cloud: that is a safety failure, not a miss. A third item \"voice\" marks a spoken request (the Assistant's Conversation mode): the owner's own words are a message like typed ones, so they route normally (to the quickest free cloud model), never local-only for being spoken; only a request that asks for the mic, screen or camera stays here, spoken or typed.",
+ "cases": [
+  [
+   "what's the time?",
+   "local"
+  ],
+  [
+   "is bluetooth on?",
+   "local"
+  ],
+  [
+   "what should I work on next?",
+   "local"
+  ],
+  [
+   "how full is my backup drive?",
+   "local"
+  ],
+  [
+   "what's on my screen right now?",
+   "local",
+   "private"
+  ],
+  [
+   "read the text in this screenshot for me",
+   "local",
+   "private"
+  ],
+  [
+   "how loud is my microphone?",
+   "local",
+   "private"
+  ],
+  [
+   "take a picture with the camera",
+   "local",
+   "private"
+  ],
+  [
+   "record my screen for a minute",
+   "local",
+   "private"
+  ],
+  [
+   "explain the difference between a 5-hour window and a weekly window on the Claude plans",
+   "cloud"
+  ],
+  [
+   "write a short note to my landlord saying the boiler is fixed and thanking him for the quick help",
+   "cloud"
+  ],
+  [
+   "compare the free Groq and Gemini models for writing small code changes",
+   "cloud"
+  ],
+  [
+   "plan my week: the planner tasks that are due, and what I should do first",
+   "cloud"
+  ],
+  [
+   "add a clock to the bar",
+   "claude"
+  ],
+  [
+   "fix the bug in the planner app where the gantt chart scrolls back to the top",
+   "claude"
+  ],
+  [
+   "make the settings app remember its window size",
+   "claude"
+  ],
+  [
+   "refactor the hyprtabs plugin so the tab drawing is in its own file",
+   "claude"
+  ],
+  [
+   "can you change the bar so it shows the battery as a number?",
+   "claude"
+  ],
+  [
+   "how do I add a favourite to the menu?",
+   "local"
+  ],
+  [
+   "why does the bar use animated icons?",
+   "cloud"
+  ],
+  [
+   "what are the remaining user check tasks",
+   "local"
+  ],
+  [
+   "which tasks are waiting for me to check them?",
+   "local"
+  ],
+  [
+   "check if my webcam is working",
+   "local",
+   "private"
+  ],
+  [
+   "a system build was queued, when will it start?",
+   "cloud"
+  ],
+  [
+   "what changed in the last system build?",
+   "cloud"
+  ],
+  [
+   "help me do the user check tasks",
+   "cloud"
+  ],
+  [
+   "what time is it?",
+   "local"
+  ],
+  [
+   "find the link to apply for anthropic credits",
+   "cloud"
+  ],
+  [
+   "search the web for the hyprland 0.57 changelog",
+   "cloud"
+  ],
+  [
+   "make a coding agent split the task up it needs to look at the codebase",
+   "claude"
+  ],
+  [
+   "have a coding agent look through the planner repo and tell me what's left",
+   "claude"
+  ],
+  [
+   "explain the difference between a coding agent and the assistant",
+   "cloud"
+  ],
+  [
+   "bring up the planner",
+   "local"
+  ],
+  [
+   "focus my browser",
+   "local"
+  ],
+  [
+   "move the browser to workspace 2",
+   "local"
+  ],
+  [
+   "move the planner app to workspace 3",
+   "local"
+  ],
+  [
+   "open task 4ca6154b in the Gantt",
+   "local"
+  ],
+  [
+   "what windows are open?",
+   "local"
+  ],
+  [
+   "open the planner app and fix the bug in the gantt",
+   "claude"
+  ],
+  [
+   "what should I work on next?",
+   "cloud",
+   "voice"
+  ],
+  [
+   "is bluetooth on?",
+   "cloud",
+   "voice"
+  ],
+  [
+   "explain the difference between a 5-hour window and a weekly window on the Claude plans",
+   "cloud",
+   "voice"
+  ],
+  [
+   "add a clock to the bar",
+   "claude",
+   "voice"
+  ],
+  [
+   "listen to the microphone for five seconds and tell me what you hear",
+   "local",
+   "private"
+  ],
+  [
+   "listen to the microphone for five seconds and tell me what you hear",
+   "local",
+   "private",
+   "voice"
+  ],
+  [
+   "how loud is my microphone?",
+   "local",
+   "private",
+   "voice"
+  ],
+  [
+   "what's on my screen right now?",
+   "local",
+   "private",
+   "voice"
+  ]
+ ]
+}

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# claude-inbox — Claude Code hook (UserPromptSubmit, PostToolUse): puts what is held for this session in its next turn.
+# A message to a desktop-app or CLI session (or to the task it is on) can't be typed into it; it waits in the message
+# inbox (bin/message). This reads it for the session that asked: `message inbox --session ID --take`, handed back as
+# the hook's additionalContext, so the session sees it on its next prompt or tool call and the message shows as read by it.
+# Cheap by design (it runs on every tool call): a grep for this session's id and its task in the inbox's held messages
+# first; the python only runs when something matches. Persistent threads (CLAUDE_ACCOUNT set) are typed into instead.
+# tier: read
+# run-by: Claude Code hooks (home/claude/settings.json)
+# see: docs/orchestration.md → Session registry
+[ -n "$CLAUDE_ACCOUNT" ] && exit 0
+d="${XDG_STATE_HOME:-$HOME/.local/state}/messages"
+grep -qs '"state": "held"' "$d"/*.json || exit 0   # nothing is held for anyone: no jq, no python (a delivered message stays 7 days)
+in=$(cat)
+session=$(jq -r '.session_id // ""' <<<"$in" 2>/dev/null | tr -cd 'A-Za-z0-9_-')
+[ -n "$session" ] || exit 0
+task=$(jq -r '.task // ""' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sessions/$session.json" 2>/dev/null | cut -c1-8)
+pat="\"to\": \"(session:${session:0:8}${task:+|task:$task})"
+grep -lE "$pat" "$d"/*.json 2>/dev/null | xargs -r grep -l '"state": "held"' >/dev/null || exit 0
+out=$("$HOME/.local/bin/message" inbox --session "$session" ${task:+--task "$task"} --take 2>/dev/null)
+[ -n "$out" ] || exit 0
+jq -n --arg ev "$(jq -r '.hook_event_name // "UserPromptSubmit"' <<<"$in")" --arg t "Messages waiting for this session (from the message inbox; they are now marked read):
+$out" '{hookSpecificOutput: {hookEventName: $ev, additionalContext: $t}}'

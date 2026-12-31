@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# ui-link — send the user a clickable link as a notification.
+#   ui-link URL [TITLE] [BODY]
+# tier: show
+# see: docs/ui-library.md → Components
+url="$1"; [ -z "$url" ] && exit 1
+exec "$HOME/.config/ui/components/ui-notify" --app Claude --title "${2:-Link}" --body "${3:-$url}" --open "$HOME/.config/ui/components/ui-show $(printf '%q' "$url")"

@@ -1,0 +1,1061 @@
+{
+ "$comment": "A snapshot of agentd's catalogue (2026-12-18) for test_agent.py's picking test; `agent eval --picks` checks the same requests against the live one.",
+ "tools": [
+  {
+   "id": "ui-app-icon",
+   "kind": "command",
+   "summary": "find an app's icon from its window class and write it as a square, monochrome PNG",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-build",
+   "kind": "command",
+   "summary": "render design tokens (~/src/design-system/tokens.toml) into every app's theme, then reload",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-drives",
+   "kind": "command",
+   "summary": "drive health report (SMART), one block per drive",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-fullscreen",
+   "kind": "command",
+   "summary": "full screen for the focused window, keeping its tabs",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-link",
+   "kind": "command",
+   "summary": "send the user a clickable link as a notification",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-listen",
+   "kind": "command",
+   "summary": "record from the microphone and print the transcription (offline, whisper.cpp)",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-map",
+   "kind": "command",
+   "summary": "the system map: what every command on this desktop is, how to use it and how risky it is",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "--check",
+     "ls",
+     "show"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "ui-menu",
+   "kind": "command",
+   "summary": "drop-down list component (drawn by the always-running menu process, ui/apps/menu)",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-notify",
+   "kind": "command",
+   "summary": "notification component (rendered by mako, styled from tokens)",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-ocr",
+   "kind": "command",
+   "summary": "read text off the screen (or an image) with Tesseract",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-open-in",
+   "kind": "command",
+   "summary": "open a command as a new tab in a window",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-prompt",
+   "kind": "command",
+   "summary": "single-line text input component, centred under the bar",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-record",
+   "kind": "command",
+   "summary": "screen recording toggle (wf-recorder). Prints the file path when stopped",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-say",
+   "kind": "command",
+   "summary": "speak text aloud (offline, Kokoro voice from ~/.local/share/ui-voice)",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-screenshot",
+   "kind": "command",
+   "summary": "take a screenshot and print its path",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-show",
+   "kind": "command",
+   "summary": "open something for the user in the Claude terminal's sidebar (as a tab)",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-sidebar",
+   "kind": "command",
+   "summary": "a sidebar attached to the Claude terminal (kitty): things Claude shows open there,",
+   "tier": "show",
+   "tiers": {
+    "read": [
+     "status"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "ui-sound",
+   "kind": "command",
+   "summary": "short, subtle UI sounds",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-theme",
+   "kind": "command",
+   "summary": "show or set the system-wide theme",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "(no args)",
+     "list",
+     "colors",
+     "overrides"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "ask-claude",
+   "kind": "command",
+   "summary": "bar prompt \u2192 the persistent Claude thread (see claude-session). Built from ui-prompt",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "bar",
+   "kind": "command",
+   "summary": "the top bar: our own animated icons (design-system/icons/bar) in a GTK 4 layer-shell window per monitor,",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "claude-notify",
+   "kind": "command",
+   "summary": "Claude Code hook \u2192 desktop notification (ui-notify). Reads the hook JSON on stdin",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "claude-session",
+   "kind": "command",
+   "summary": "the persistent Claude Code thread, kept alive in tmux session \"claude\"",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "running"
+    ],
+    "show": [
+     "view"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "claude-state",
+   "kind": "command",
+   "summary": "Claude Code hook: records this session's state for the bar's",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "fav-menu",
+   "kind": "command",
+   "summary": "the favourites drop-down (list: ~/.config/favorites, read by the menu process). Built from ui-menu + ui-open-in",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "menu",
+   "kind": "command",
+   "summary": "our drop-down menus (the + on a tab strip, the start button, power): one always-running process with a",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "power-menu",
+   "kind": "command",
+   "summary": "the bar's power button: a small drop-down with Log out / Restart / Power off (animated icons)",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "sidebar-status",
+   "kind": "command",
+   "summary": "the sidebar's state for waybar's custom/sidebar: open / hidden / none",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "snip",
+   "kind": "command",
+   "summary": "the snipping tool. Run by the hyprsnip plugin when you right-drag a box",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "snip-preview",
+   "kind": "command",
+   "summary": "the snip card: the captured image with its buttons attached below",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "voice-claude",
+   "kind": "command",
+   "summary": "the bar's mic button: click to start talking, click again to send the transcription to the Claude thread",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "voice-status",
+   "kind": "command",
+   "summary": "recording state for waybar's custom/voice (JSON)",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "claude-statusline",
+   "kind": "command",
+   "summary": "Claude Code's status line: shows the plan limits and keeps the latest reading for Settings \u2192 Usage",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "fileop",
+   "kind": "command",
+   "summary": "file operations with undo for the whole system: copy, move, rename, trash, restore, one shared history",
+   "tier": "apply",
+   "tiers": {
+    "do": [
+     "copy",
+     "move",
+     "rename",
+     "trash",
+     "restore",
+     "undo",
+     "redo"
+    ],
+    "read": [
+     "history",
+     "trash-list"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "planner",
+   "kind": "command",
+   "summary": "plan work in the planner app (tasks, projects, links, CPM schedule) from the command line",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "ls",
+     "next",
+     "show",
+     "path",
+     "log"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "sys-disks",
+   "kind": "command",
+   "summary": "the drives: each disk, its partitions, filesystems, labels, where they're mounted, and which are off limits",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "sys-format",
+   "kind": "command",
+   "summary": "make a new, empty filesystem on a partition (erasing what's on it), after showing the plan",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "--dry-run"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "sys-mount",
+   "kind": "command",
+   "summary": "mount or unmount a drive's filesystem (through udisks, like the file manager: under /run/media)",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "list",
+     "(no args)"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "sys-partition",
+   "kind": "command",
+   "summary": "erase a disk and give it a new partition table (sfdisk), after showing the exact plan",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "--dry-run"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "sys-service",
+   "kind": "command",
+   "summary": "a background service's state, logs, and start / stop / restart (yours or the system's)",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "list",
+     "status",
+     "logs",
+     "--dry-run"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "sysbuild",
+   "kind": "command",
+   "summary": "ask the system service to build, upgrade, roll back or clean up; see its queue and results",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "status",
+     "log",
+     "job",
+     "generations",
+     "diff",
+     "check"
+    ],
+    "do": [
+     "cleanup",
+     "restart-apps",
+     "settings"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "system-check",
+   "kind": "command",
+   "summary": "verify the desktop is healthy. Run after any change",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "system-updates",
+   "kind": "command",
+   "summary": "what's newer than what this machine runs (read-only: never updates anything)",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "ui-bump",
+   "kind": "command",
+   "summary": "move every app to one commit of the shared library (@chris/ui), end to end: now `sysbuild bump`",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "--dry-run"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "settings__buildSystem",
+   "kind": "app",
+   "summary": "Build and switch what is committed (an app's commits not built yet), with checks and rollback.",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__bumpAppLibrary",
+   "kind": "app",
+   "summary": "Move one app, or every app, to the latest shared library (@chris/ui or @chris/tokens) and build it.",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__checkHealth",
+   "kind": "app",
+   "summary": "Run the health checks now (disk space, the NTFS drive, failed services, drive health, the system map).",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__checkUpdates",
+   "kind": "app",
+   "summary": "Check what's newer: the NixOS release, Hyprland, our apps' commits, the apps' library versions.",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__connectBluetoothDevice",
+   "kind": "app",
+   "summary": "Connect a paired device.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__connectWifi",
+   "kind": "app",
+   "summary": "Join a Wi-Fi network: a saved one by name, or a new one with its password (stored by NetworkManager).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__disconnectBluetoothDevice",
+   "kind": "app",
+   "summary": "Disconnect a device (it stays paired).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__forgetBluetoothDevice",
+   "kind": "app",
+   "summary": "Forget (unpair) a device; it has to be paired again to use it.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__forgetWifi",
+   "kind": "app",
+   "summary": "Forget a saved Wi-Fi network and its password.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__openSupabaseUsage",
+   "kind": "app",
+   "summary": "Open Supabase's own usage page (the numbers it bills) in the browser.",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__pairBluetoothDevice",
+   "kind": "app",
+   "summary": "Pair, trust and connect a device that is in pairing mode (by its address).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__readBluetooth",
+   "kind": "app",
+   "summary": "Bluetooth state: adapter on/off, scanning, known devices (paired, connected, battery) and USB devices.",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__readCameraFrame",
+   "kind": "app",
+   "summary": "Take one still frame from a camera (the live preview), to check it works and what it sees.",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__readMicLevels",
+   "kind": "app",
+   "summary": "Read the microphones' current input levels (the meter), to check one is working.",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__readNetwork",
+   "kind": "app",
+   "summary": "Network state: wired and Wi-Fi adapters with addresses, Wi-Fi networks in range, saved networks and VPNs.",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__readUsage",
+   "kind": "app",
+   "summary": "Read Supabase data transfer this month per app and each Claude account's plan limits (local files only).",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__rollbackSystem",
+   "kind": "app",
+   "summary": "Switch the whole system back to an earlier version (generation); updates then follow that version.",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__scanBluetooth",
+   "kind": "app",
+   "summary": "Look for nearby Bluetooth devices for 30 seconds; found devices appear in readBluetooth.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setBluetoothPower",
+   "kind": "app",
+   "summary": "Turn the Bluetooth adapter on or off.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setDefaultCamera",
+   "kind": "app",
+   "summary": "Choose which camera apps use by default.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setDefaultOutput",
+   "kind": "app",
+   "summary": "Choose which speaker or headphones play sound (or which microphone records).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setDoNotDisturb",
+   "kind": "app",
+   "summary": "Turn do-not-disturb on or off (notifications are held while on).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setDownloads",
+   "kind": "app",
+   "summary": "Set how many downloads a build runs at once (1\u201332).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setMute",
+   "kind": "app",
+   "summary": "Mute or unmute a speaker, microphone or app.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setTheme",
+   "kind": "app",
+   "summary": "Switch the system-wide theme (desktop and every app).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setUpgradeNotifications",
+   "kind": "app",
+   "summary": "Turn the weekly upgrade-available notification on or off.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setVolume",
+   "kind": "app",
+   "summary": "Set a speaker's, microphone's or app's volume (0 to 100 %).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setVpn",
+   "kind": "app",
+   "summary": "Turn a saved VPN connection on or off.",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__setWifiPower",
+   "kind": "app",
+   "summary": "Turn Wi-Fi on or off (the wired connection is never touched).",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "settings__upgradeSystem",
+   "kind": "app",
+   "summary": "Upgrade NixOS to the release the version check found: builds first, switches only if every check passes, rolls back on failure.",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_state",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_fields",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_actions",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_recipe",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_scroll",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_wait",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_screenshot",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_open",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_back",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_tabs",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "show",
+   "tiers": {
+    "read": [
+     "without index"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "browser__browser_await_login",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "show",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_fill",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_note",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_click",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "browser__browser_press",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_status",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_scenes",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_input_kinds",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_inputs",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_source_options",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_screenshot",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_launch",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_quit",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_setup_default",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_scene",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_scene_item",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_remove_source",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_add_source",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_source_settings",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "without settings"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "obs__obs_audio",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "obs__obs_record",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "action status"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "obs__obs_record_directory",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "without path"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "obs__obs_replay_buffer",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "do",
+   "tiers": {
+    "read": [
+     "action status"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "obs__obs_stream",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "action status"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "obs__obs_request",
+   "kind": "mcp",
+   "summary": "",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "shell",
+   "kind": "shell",
+   "summary": "Run a shell command (from ~). A pipeline joined only by | of these read-only programs runs at once: basename, cat, cmp, column, cut, date, df, diff, dirname, du, echo, find, findmnt, free, git, grep, head, hostname, hyprctl, id, ip, journalctl, jq, ls, lsblk, lscpu, md5sum, nl, nproc, nvidia-smi, pgrep, ps, pwd, readlink, realpath, rev, sha256sum, sort, ss, stat, systemctl, tac, tail, tr, tree, uname, uniq, uptime, wc, which, whoami (some with limits: git, systemctl, ip, hyprctl only their read subcommands). No > < ; && $(\u2026) ` or variables there. Anything else is shown to the owner and runs (in bash) only if approved. Never-read paths are refused.",
+   "tier": "apply",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "web-search",
+   "kind": "command",
+   "summary": "search the web with a model that has web access: an answer and the pages it came from",
+   "tier": "read",
+   "tiers": {},
+   "touches": [
+    "network"
+   ],
+   "callable": true,
+   "dry_run": null,
+   "undoable": false
+  },
+  {
+   "id": "ui-window",
+   "kind": "command",
+   "summary": "open or bring up an app (planner, Settings, Chrome, Files, Assistant\u2026), or find, focus, move or close a window (Hyprland)",
+   "tier": "apply",
+   "tiers": {
+    "read": [
+     "list",
+     "places"
+    ],
+    "show": [
+     "focus",
+     "open"
+    ],
+    "do": [
+     "move"
+    ]
+   },
+   "touches": [],
+   "callable": true,
+   "dry_run": null,
+   "undoable": true
+  },
+  {
+   "id": "files",
+   "kind": "command",
+   "summary": "find files and folders on this machine by name, newest first: videos, pictures, songs, documents (where is X, the latest X).",
+   "tier": "read",
+   "tiers": {},
+   "callable": true
+  },
+  {
+   "id": "repos",
+   "kind": "command",
+   "summary": "the git checkouts on this machine (~/system, ~/src, ~/GitHub), as refs",
+   "tier": "read",
+   "tiers": {
+    "do": [
+     "open"
+    ]
+   },
+   "callable": true
+  },
+  {
+   "id": "jobsearch",
+   "kind": "command",
+   "summary": "the job search: postings found, submitted, interviews, rejections and follow-ups (the Job Search app), as job refs.",
+   "tier": "read",
+   "tiers": {
+    "do": [
+     "open"
+    ]
+   },
+   "callable": true
+  }
+ ]
+}

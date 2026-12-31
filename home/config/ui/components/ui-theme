@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""ui-theme — show or set the system-wide theme.
+
+  ui-theme            print the active theme
+  ui-theme list       list themes (* = active)
+  ui-theme <name>     switch: writes ~/.config/ui/theme, then ui-build regenerates + reloads the desktop
+  ui-theme next       cycle to the next theme
+  ui-theme colors     the editable colours of the active theme, as JSON (value, theme default, edited?)
+  ui-theme palettes   every theme's colours as JSON, for theme pickers: name, label, description, scheme (dark/light),
+                      the editable colours (with the person's edits to that theme) and the 16 terminal colours
+  ui-theme overrides  the person's edits to the active theme, as JSON: {"surface": "#112233"} (css names)
+  ui-theme set-color <id> <#rrggbb>   edit one colour of the active theme (e.g. color.surface), then rebuild + reload
+  ui-theme reset-color [<id>]         undo one edit, or all of the active theme's edits
+  ui-theme wallpaper [<splash-id>|none]  print or set the wallpaper: one of the splashes of @chris/ui/splash (themed,
+                                      animated). Shown behind the desktop (`wallpaper`) and on the login screens
+
+Themes live in ~/src/design-system/themes/. Web apps (calendar, harness) and browse follow the change by themselves.
+
+tier: do
+tier read: (no args), list, colors, palettes, overrides, wallpaper (no args)
+undo set-color, reset-color, wallpaper: -
+undo: ui-theme {before}
+before: ui-theme
+see: docs/ui-library.md → Themes
+card list, -: theme
+card colors, palettes, overrides, set-color, reset-color, wallpaper: -
+card: action theme
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.environ.get("DESIGN_SYSTEM", os.path.expanduser("~/src/design-system")))
+import tokens  # noqa: E402
+
+names, current = tokens.list_themes(), tokens.active_theme()
+arg = sys.argv[1] if len(sys.argv) > 1 else ""
+
+
+def rebuild():
+    subprocess.run([os.path.expanduser("~/.config/ui/build.py")], check=True)
+
+
+if arg == "colors":
+    import json
+    base = tokens.load_tokens(current)  # the theme as shipped
+    edits = tokens.load_overrides(current)
+    out = []
+    for cid, (label, group) in tokens.EDITABLE.items():
+        sec, key = cid.split(".", 1)
+        shipped = base[sec].get(key) or (base["color"]["text"] if key == "brand" else base["color"]["desktop"])
+        out.append({"id": cid, "label": label, "group": group, "base": shipped, "value": edits.get(cid, shipped), "edited": cid in edits})
+    print(json.dumps(out))
+elif arg == "palettes":
+    import json
+    import re
+
+    def about(name):
+        """Label and description from the theme file's first line: `# Theme: Nord. Moonlit neutrals. Ported from ...`."""
+        if name == tokens.DEFAULT_THEME:
+            return "Mono", "The default: near-black and monochrome."
+        try:
+            first = open(os.path.join(tokens.THEMES_DIR, f"{name}.toml")).readline()
+        except OSError:
+            first = ""
+        m = re.match(r"#\s*Theme:\s*([^.(]+?)\s*(?:\([^)]*\))?\.\s*(.*)", first)
+        if not m:
+            return name.replace("-", " ").title(), ""
+        keep = [x for x in re.split(r"(?<=\.)\s+", m.group(2).strip()) if x and not re.match(r"(Overrides|Ported|From)\b", x)]
+        return m.group(1).strip(), " ".join(keep)
+
+    out = []
+    for n in names:
+        base = tokens.load_tokens(n)
+        edits = tokens.load_overrides(n)
+        colors = {}
+        for cid in tokens.EDITABLE:
+            sec, key = cid.split(".", 1)
+            colors[cid] = edits.get(cid) or base[sec].get(key) or (base["color"]["text"] if key == "brand" else base["color"]["desktop"])
+        term = base.get("terminal", {})
+        label, description = about(n)
+        out.append({"name": n, "label": label, "description": description, "scheme": base.get("meta", {}).get("scheme", "dark"),
+                    "active": n == current, "edited": bool(edits), "colors": colors, "terminal": [term.get(f"c{i}") for i in range(16) if term.get(f"c{i}")]})
+    print(json.dumps(out))
+elif arg == "overrides":
+    import json
+    print(json.dumps({cid.split(".", 1)[1].replace("_", "-"): v for cid, v in tokens.load_overrides(current).items()}))
+elif arg == "set-color":
+    import re
+    if len(sys.argv) != 4 or sys.argv[2] not in tokens.EDITABLE or not re.fullmatch(r"#[0-9a-fA-F]{6}", sys.argv[3]):
+        sys.exit("usage: ui-theme set-color <color.surface|...> <#rrggbb>")
+    edits = tokens.load_overrides(current)
+    edits[sys.argv[2]] = sys.argv[3].lower()
+    tokens.save_overrides(current, edits)
+    rebuild()
+elif arg == "reset-color":
+    edits = tokens.load_overrides(current)
+    if len(sys.argv) > 2:
+        edits.pop(sys.argv[2], None)
+    else:
+        edits = {}
+    tokens.save_overrides(current, edits)
+    rebuild()
+elif arg == "wallpaper":
+    import re
+    wp = os.path.expanduser("~/.config/ui/wallpaper")
+    if len(sys.argv) == 2:
+        print(open(wp).read().strip() if os.path.exists(wp) else "none")
+    else:
+        want = "" if sys.argv[2] == "none" else sys.argv[2]
+        if want and not re.fullmatch(r"[a-z0-9-]{1,60}", want):
+            sys.exit("usage: ui-theme wallpaper [<splash-id>|none]")
+        with open(wp, "w") as f:
+            f.write(want + "\n")
+        rebuild()  # ui-build writes /var/lib/ui/theme.json; the wallpaper and the login screen read it
+elif arg == "":
+    print(current)
+elif arg == "list":
+    for n in names:
+        print(("* " if n == current else "  ") + n)
+else:
+    target = names[(names.index(current) + 1) % len(names)] if arg == "next" else arg
+    if target not in names:
+        sys.exit(f"ui-theme: no theme '{target}' (have: {', '.join(names)})")
+    with open(tokens.THEME_FILE, "w") as f:
+        f.write(target + "\n")
+    subprocess.run([os.path.expanduser("~/.config/ui/build.py")], check=True)
+    print(f"theme: {target}")

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# hypr-tab — bring a named window's tab to the front of its Hyprland group (hyprtabs), and put the previous tab back.
+#   hypr-tab show MATCH   focus the window whose class or title contains MATCH (its tab becomes the group's active tab,
+#                         even on another workspace); the address of the tab that was active is kept for `back`
+#   hypr-tab back         focus the tab that was active before the last `show`
+#   hypr-tab addr MATCH   print the matching window's address (no change)
+# Hyprland 0.57 Lua dispatch (hl.dsp.focus). Used by the OBS tab recording (docs/obs.md → Tab recording).
+#
+# tier: do
+# run-by: Claude Code (obs tools), the owner
+# see: docs/hyprtabs.md
+set -eu
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr-tab.prev"
+clients() { hyprctl clients -j; }
+addr_of() {
+  clients | python3 -c '
+import json, sys
+m = sys.argv[1].lower()
+hits = [c for c in json.load(sys.stdin) if m in c.get("class", "").lower() or m in c.get("title", "").lower()]
+if not hits:
+    sys.exit("no window matches " + m)
+print(hits[0]["address"])' "$1"
+}
+active() { hyprctl activewindow -j | python3 -c 'import json,sys; print(json.load(sys.stdin).get("address",""))'; }
+focus() { hyprctl dispatch "hl.dsp.focus({window='address:$1'})" >/dev/null; }
+case "${1:-}" in
+  show)
+    [ -n "${2:-}" ] || { echo "usage: hypr-tab show MATCH" >&2; exit 2; }
+    target="$(addr_of "$2")"
+    prev="$(active)"
+    [ "$prev" != "$target" ] && printf '%s\n' "$prev" > "$STATE"
+    focus "$target"
+    for _ in $(seq 1 40); do [ "$(active)" = "$target" ] && break; sleep 0.1; done
+    [ "$(active)" = "$target" ] || { echo "could not bring $target to the front" >&2; exit 1; }
+    echo "$target"
+    ;;
+  back)
+    [ -f "$STATE" ] || { echo "nothing to go back to" >&2; exit 1; }
+    prev="$(cat "$STATE")"
+    focus "$prev"
+    rm -f "$STATE"
+    echo "$prev"
+    ;;
+  addr)
+    addr_of "${2:?usage: hypr-tab addr MATCH}"
+    ;;
+  *)
+    echo "usage: hypr-tab show MATCH | back | addr MATCH" >&2
+    exit 2
+    ;;
+esac

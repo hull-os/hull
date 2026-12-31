@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# ui-screenshot — take a screenshot and print its path.
+#   ui-screenshot [--full | --region | --window] [OUTFILE]
+# --full (default): whole screen   --region: drag to select   --window: the focused window
+# tier: read
+# touches: screen
+# see: docs/ui-library.md → Components
+# card: media
+mode="--full"; out=""
+for a in "$@"; do case "$a" in --full|--region|--window) mode="$a" ;; *) out="$a" ;; esac; done
+dir="$HOME/Pictures/Screenshots"; mkdir -p "$dir"
+[ -z "$out" ] && out="$dir/$(date +%Y-%m-%d_%H-%M-%S).png"
+case "$mode" in
+    --full)   grim "$out" ;;
+    --region) geo=$(slurp -d) || exit 1; grim -g "$geo" "$out" ;;
+    --window) geo=$(hyprctl activewindow -j | jq -r '"\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"'); grim -g "$geo" "$out" ;;
+esac || exit 1
+printf '%s\n' "$out"

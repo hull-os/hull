@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# claude-session — the persistent Claude Code threads, kept alive in tmux: one per Claude account.
+#   claude-session [--account NAME] ensure [message]   start it (resuming the latest conversation) if not running;
+#                                                                a thread that outlived a log out is restarted (resumed) for the new desktop session
+#   claude-session [--account NAME] [--model M] send <message>   type a message into it (starts it if needed);
+#                                                                with --model it switches the thread to that model
+#                                                                first (/model M: it stays on it after)
+#   claude-session [--account NAME] view               show it in a terminal (focus if already shown)
+#   claude-session [--account NAME] running            exit 0 if its tmux thread exists
+#   claude-session accounts                                      list the accounts and whether each is signed in
+#   claude-session [--account NAME] waiting            exit 0 if its thread shows a prompt waiting for you
+#   claude-session [--account NAME] limits             save a limit its screen shows ("hit your weekly
+#                                                                limit · resets …") as a usage reading
+# Accounts: the ones in ~/.config/hull/accounts.toml (`hull-accounts list`), each with its tmux thread and login
+# folder. The default account keeps Claude Code's own config (~/.claude); any other has a folder of its own, sharing the
+# default's settings, keybindings and skills (sign in once in its thread with /login).
+# The default is $CLAUDE_ACCOUNT, else the file's default (a thread sets CLAUDE_ACCOUNT, so its hooks open the right one).
+# A thread runs in ~/system (trusted once, unlike ~, where Claude Code asks again at every start and the thread sat at
+# that prompt) and resumes its own conversation by id (~/.local/state/claude-session/<account>.id), never the newest
+# one there (desktop sessions share that folder). `send` never types into a prompt that's waiting for the owner.
+# tier: do
+# tier read: running, accounts, waiting, limits
+# tier show: view
+# run-by: login (ensure), ask-claude, voice-claude, the bar, claude-notify, the planner (Send to Claude)
+# see: docs/claude.md → The persistent thread
+VA="$HOME/.local/bin/hull-accounts"
+default=$("$VA" default)
+account=${CLAUDE_ACCOUNT:-$default}
+model=
+while :; do
+    case "$1" in
+        --account) account=$2; shift 2 ;;
+        --model) model=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+# a model id or alias: letters, digits, dots, dashes, brackets (claude-opus-5-5, sonnet, opus[1m]); nothing to type
+case "$model" in *[!a-zA-Z0-9.:_\[\]-]*) echo "claude-session: bad model '$model'" >&2; exit 2 ;; esac
+S=$("$VA" tmux "$account") && conf=$("$VA" config "$account") || { echo "claude-session: unknown account '$account' ($("$VA" list | cut -d' ' -f1 | paste -sd' '))" >&2; exit 2; }
+running() { tmux has-session -t "=$S" 2>/dev/null; }
+
+# a Claude Code started outside tmux (e.g. in a plain terminal) — reuse it rather than starting a second copy
+legacy_window() {
+    for pid in $(pgrep -f '/bin/claude( |$)'); do
+        # skip the one inside tmux
+        tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -q '^TMUX=' && continue
+        p=$pid
+        while [ "${p:-1}" -gt 1 ]; do
+            w=$(hyprctl clients -j | jq -r --argjson p "$p" '.[] | select(.pid == $p) | .address' | head -1)
+            [ -n "$w" ] && { echo "$w"; return 0; }
+            p=$(ps -o ppid= -p "$p" | tr -d ' ')
+        done
+    done
+    return 1
+}
+
+# the second config dir: its own sign-in and history, the shared settings, keybindings and skills
+setup_conf() {
+    [ "$account" = "$default" ] && return 0
+    mkdir -p "$conf"
+    for f in settings.json keybindings.json skills; do ln -sfn "$HOME/system/home/claude/$f" "$conf/$f"; done
+}
+signed_in() { [ -s "$conf/.credentials.json" ]; }
+# its own conversation: resumed by id if its transcript exists, else a new one with a new id (kept for next time)
+ids="${XDG_STATE_HOME:-$HOME/.local/state}/claude-session"
+start_args() {
+    mkdir -p "$ids"
+    local id; id=$(cat "$ids/$account.id" 2>/dev/null)
+    if [ -n "$id" ] && [ -f "$conf/projects/-home-chris-system/$id.jsonl" ]; then echo --resume "$id"; return; fi
+    id=$(cat /proc/sys/kernel/random/uuid); echo "$id" > "$ids/$account.id"; echo --session-id "$id"
+}
+# a prompt on its screen waiting for the owner (trust, sign-in, a menu): typing there would answer it
+# a limit message on its screen → a usage reading (an account out of allowance never replies, so no status line)
+limits() { tmux capture-pane -p -t "=$S:" -S -200 2>/dev/null | "$HOME/.local/bin/claude-statusline" --from-screen "$account"; }
+waiting() { tmux capture-pane -p -t "=$S:" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -15 | grep -qE 'Enter to confirm|Esc to cancel|trust this folder|Select login method|Press Enter to continue|Syntax theme:'; }
+# a Claude Code started from inside another (the desktop app's sessions, a Claude Code shell) passes on its own
+# variables: the desktop app's API address and session tokens, entrypoint "claude-desktop", its organisation. A thread
+# that inherits them isn't its own login (2026-12-20: both threads ran as the desktop app's account, and the status line,
+# seeing "claude-desktop", saved no reading). So they are dropped, from the tmux server too (new sessions start from
+# its environment, which is whoever started the server's)
+inherited() { # the names, from stdin's NAME=value lines
+    grep -oE '^(CLAUDECODE|CLAUDE_CODE_[A-Z0-9_]*|CLAUDE_AGENT_SDK_[A-Z0-9_]*|CLAUDE_DESKTOP_[A-Z0-9_]*|CLAUDE_EFFORT|CLAUDE_PID|CLAUDE_PREVIEW_[A-Z0-9_]*|ANTHROPIC_[A-Z0-9_]*|MCP_CONNECTION_[A-Z0-9_]*|MCP_SERVER_[A-Z0-9_]*|DISABLE_AUTOUPDATER|DISABLE_INSTALLATION_CHECKS|DISABLE_MICROCOMPACT)=' | tr -d =
+}
+start() { # [first message]
+    setup_conf
+    for v in $(tmux show-environment -g 2>/dev/null | inherited); do tmux set-environment -g -u "$v"; done
+    local drop=(); for v in $(env | inherited); do drop+=(-u "$v"); done
+    # the default account keeps Claude Code's default config (~/.claude + ~/.claude.json): setting CLAUDE_CONFIG_DIR would move
+    # where it looks for .claude.json
+    local env=(-e CLAUDE_ACCOUNT="$account")
+    [ "$account" = "$default" ] || env+=(-e CLAUDE_CONFIG_DIR="$conf")
+    env "${drop[@]}" tmux new-session -d -s "$S" -x 200 -y 50 -c "$HOME/system" "${env[@]}" \
+        env "${drop[@]}" claude $(start_args) ${model:+--model "$model"} ${1:+"$1"}
+    # which desktop session it was started in: after a log out + log in (the thread survives, see linger in
+    # configuration.nix) its environment (Wayland/Hyprland variables) is stale, see `refresh`
+    tmux set-option -t "=$S" @hypr "${HYPRLAND_INSTANCE_SIGNATURE:-none}" 2>/dev/null
+}
+# a thread from an earlier desktop session can't reach this one (hyprctl, ui-show, notifications): restart it, it
+# resumes its own conversation by id. Only a log in changes the signature, so a running thread is otherwise left alone.
+refresh() {
+    running || return 0
+    [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || return 0
+    [ "$(tmux show-option -t "=$S" -qv @hypr 2>/dev/null)" = "$HYPRLAND_INSTANCE_SIGNATURE" ] && return 0
+    tmux kill-session -t "=$S"
+    start ""
+}
+
+case "$1" in
+    accounts)
+        for a in $("$VA" list | cut -d' ' -f1); do
+            c=$("$VA" config "$a")
+            [ -s "$c/.credentials.json" ] && echo "$a signed in" || echo "$a not signed in"
+        done ;;
+    running) running ;;
+    waiting) running && { limits >/dev/null; waiting; } ;;
+    limits) running && limits ;;
+    ensure)
+        running && { refresh; exit 0; }
+        [ "$account" = "$default" ] && legacy_window >/dev/null && exit 0
+        shift
+        start "$*"
+        ;;
+    send)
+        shift; msg="$*"; [ -z "$msg" ] && exit 1
+        if [ "$account" != "$default" ] && ! signed_in; then
+            echo "Claude ($account) isn't signed in yet: open its thread (claude-session --account $account view) and sign in once" >&2
+            exit 3
+        fi
+        running && limits >/dev/null
+        if running && waiting; then
+            echo "Claude ($account) is waiting for you at a prompt (sign-in, trust, a menu): open it with claude-session --account $account view" >&2
+            exit 4
+        elif running; then
+            if [ -n "$model" ]; then
+                tmux send-keys -t "=$S:" -l -- "/model $model"
+                tmux send-keys -t "=$S:" Enter
+                sleep 2   # 0.5 s lost the message that followed (2026-12-23: only "Set model" showed, the task text never landed)
+            fi
+            tmux send-keys -t "=$S:" -l -- "$msg"
+            tmux send-keys -t "=$S:" Enter
+        elif [ "$account" = "$default" ] && w=$(legacy_window); then
+            prev=$(hyprctl activewindow -j | jq -r .address)
+            hyprctl dispatch "hl.dsp.focus({window=\"address:$w\"})" >/dev/null
+            sleep 0.1
+            [ -n "$model" ] && { wtype -- "/model $model"; wtype -k Return; sleep 0.5; }
+            wtype -- "$msg"; wtype -k Return
+            # go back to where you were; the reply arrives as a notification
+            [ -n "$prev" ] && [ "$prev" != "$w" ] && hyprctl dispatch "hl.dsp.focus({window=\"address:$prev\"})" >/dev/null
+        else
+            "$0" --account "$account" ${model:+--model "$model"} ensure "$msg"
+        fi
+        ;;
+    view)
+        if running; then
+            cls=$([ "$account" = "$default" ] && echo claude-view || echo "claude-view-$account")
+            w=$(hyprctl clients -j | jq -r --arg c "$cls" '.[] | select(.class == $c) | .address' | head -1)
+            if [ -n "$w" ]; then
+                hyprctl dispatch "hl.dsp.focus({window=\"address:$w\"})" >/dev/null
+            else
+                setsid kitty --class "$cls" --title "$([ "$account" = "$default" ] && echo Claude || echo "Claude ($account)")" tmux attach -t "=$S" >/dev/null 2>&1 &
+            fi
+        elif [ "$account" = "$default" ] && w=$(legacy_window); then
+            hyprctl dispatch "hl.dsp.focus({window=\"address:$w\"})" >/dev/null
+        else
+            "$0" --account "$account" ensure && exec "$0" --account "$account" view
+        fi
+        ;;
+    *) sed -n 2,13p "$0"; exit 1 ;;
+esac

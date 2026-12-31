@@ -1,0 +1,104 @@
+/* the top bar (ui/apps/bar) — look of waybar.css, plus the animated icons (design-system/icons/bar/icons.css) */
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+* { box-sizing: border-box; font-family: "$font_ui", sans-serif; font-size: ${font_size_bar}px; }
+.bar {
+  height: ${layout_bar_height}px; display: flex; align-items: stretch; justify-content: space-between;
+  background: color-mix(in srgb, $color_bar calc(${tabs_inactive_alpha} * 100%), transparent); color: $color_text_muted; border-bottom: 1px solid $color_border;
+  user-select: none; -webkit-user-select: none; cursor: default;
+}
+.side { display: flex; align-items: stretch; flex: 1; }
+.right { justify-content: flex-end; }
+.center { display: flex; align-items: stretch; }
+button { white-space: nowrap;
+  all: unset; display: flex; align-items: center; justify-content: center; gap: 6px;
+  color: inherit; padding: 0 10px; min-width: ${layout_bar_height}px; transition: background 120ms ease, color 120ms ease;
+}
+button:hover { background: $color_hover; color: $color_text; }
+button:active { background: $color_pressed; color: $color_text; }
+.btn .ico { font-size: 16px; }
+.btn.wide { padding: 0 12px; }
+.label { font-variant-numeric: tabular-nums; }
+.workspaces { display: flex; }
+.workspaces .w { min-width: ${layout_bar_height}px; font-weight: 600; }
+.clock { color: $color_text; gap: 10px; white-space: nowrap; }
+.clock span + span { font-variant-numeric: tabular-nums; }
+/* icon buttons and workspace buttons look like the window tabs' + / x blocks: a short tab (slanted sides at the
+   tabs' slant, rounded top corners) in the border colour, with the icon / number cut out of it. The cut-out is
+   drawn in the bar's own colour (what is behind the block), so the icons' animations keep working. Each half of
+   the block is skewed about its bottom edge, so the bottom stays as wide as the button and the slant is the tabs'
+   at any width. */
+:is(.btn, .workspaces .w) { position: relative; isolation: isolate; color: $color_bar; --blk: $color_border;
+  --skew: atan2(${tabs_slant}, ${layout_bar_height}); }
+:is(.btn, .workspaces .w)::before, :is(.btn, .workspaces .w)::after { content: ""; position: absolute; top: 0; bottom: 0;
+  z-index: -1; background: var(--blk); transform-origin: bottom; transition: background 120ms ease; }
+:is(.btn, .workspaces .w)::before { left: 0; right: 50%; margin-right: -0.5px; transform: skewX(calc(-1 * var(--skew)));
+  border-top-left-radius: ${tabs_radius}px; }
+:is(.btn, .workspaces .w)::after { right: 0; left: 50%; margin-left: -0.5px; transform: skewX(var(--skew));
+  border-top-right-radius: ${tabs_radius}px; box-shadow: 1px 0 0 0 $color_bar; }
+:is(.btn, .workspaces .w):hover, :is(.btn, .workspaces .w):active { background: transparent; color: $color_bar; }
+:is(.btn, .workspaces .w):hover { --blk: $color_focus; }
+:is(.btn, .workspaces .w):active { --blk: $color_handle; }
+
+/* screen edges: the start button's left side and the power button's right side run straight into the corner */
+.left > .btn:first-child::before, .right > .btn:last-child::after { transform: none; border-radius: 0; box-shadow: none; }
+
+/* two stacked groups, like a tab group: start + workspaces on the left, the icon buttons on the right. Each button's
+   left side is straight and tucked under the button before it (left on top), and the thin cut in the bar colour
+   along each right slant (box-shadow above) shows where a block ends. padding-left re-centres the content in the
+   visible part. */
+.workspaces .w, .right > .btn + .btn { margin-left: calc(-1px * (${tabs_slant} + ${tabs_radius}));
+  padding-left: calc(10px + ${tabs_radius}px); }
+.workspaces .w::before, .right > .btn + .btn::before { transform: none; border-radius: 0; }
+.left > .btn { z-index: 20; }
+.workspaces .w:nth-child(1) { z-index: 19; } .workspaces .w:nth-child(2) { z-index: 18; } .workspaces .w:nth-child(3) { z-index: 17; }
+.workspaces .w:nth-child(4) { z-index: 16; } .workspaces .w:nth-child(5) { z-index: 15; } .workspaces .w:nth-child(6) { z-index: 14; }
+.workspaces .w:nth-child(7) { z-index: 13; } .workspaces .w:nth-child(8) { z-index: 12; } .workspaces .w:nth-child(9) { z-index: 11; }
+.workspaces .w:nth-child(10) { z-index: 10; }
+.right > .btn:nth-child(1) { z-index: 11; } .right > .btn:nth-child(2) { z-index: 10; } .right > .btn:nth-child(3) { z-index: 9; }
+.right > .btn:nth-child(4) { z-index: 8; } .right > .btn:nth-child(5) { z-index: 7; } .right > .btn:nth-child(6) { z-index: 6; }
+.right > .btn:nth-child(7) { z-index: 5; } .right > .btn:nth-child(8) { z-index: 4; } .right > .btn:nth-child(9) { z-index: 3; }
+.right > .btn:nth-child(10) { z-index: 2; } .right > .btn:nth-child(11) { z-index: 1; }
+
+/* the icons' dimmed parts are half-open holes: at the icons' own 0.28 they would all but vanish */
+.btn .ico { --ico-dim: 0.55; }
+/* states that read as "on": the block lights up (like a hovered tab button): the current workspace too */
+.btn:has(.ico-claude:not([data-state="idle"])), .btn:has(.ico-mic:not([data-state="idle"])),
+.btn:has(.ico-sidebar[data-state="open"]), .btn:has(.ico-bluetooth[data-state="connected"]),
+.workspaces .w.active { --blk: $color_focus; }
+/* an empty workspace's number is only half cut out */
+.workspaces .w.empty:not(.active) { color: color-mix(in srgb, $color_bar 55%, var(--blk)); }
+
+/* screen recording (OBS): the record button becomes stop + elapsed time on a block in the theme's "bad" status colour
+   that glows in and out, so a running recording can't be missed; pause/resume appears next to it. Paused = the focus
+   colour, still. Starting (OBS coming up) = lit, the disc breathes. */
+#rectime:empty { display: none; }
+#recpause { display: none; }
+#recpause.show { display: flex; }
+#recbtn.starting { --blk: $color_focus; }
+#recbtn.on, #recbtn.on:hover { --blk: $status_bad; }
+#recbtn.on:active { --blk: $status_destructive; }
+#recbtn.paused { --blk: $color_focus; }
+#recbtn.on::before, #recbtn.on::after { animation: rec-glow 1.8s ease-in-out infinite; }
+#recbtn .label { font-weight: 600; }
+@keyframes rec-glow { 50% { filter: brightness(1.3) saturate(1.15); } }
+@media (prefers-reduced-motion: reduce) { #recbtn.on::before, #recbtn.on::after { animation: none; } }
+
+/* sysbuild (docs/system-service.md → Visible: the bar item): hidden unless the system service has something to show.
+   Building: a thin track cut out of the block fills with the progress (a short segment slides while Nix evaluates),
+   the step beside it. Done: "System updated", the block lit to invite the click (restart the changed apps / power
+   menu); just a moment when nothing waits. Failed / rolled back: the "bad" status colour until clicked. */
+#sysbuild { display: none; }
+#sysbuild[data-mode="running"], #sysbuild[data-mode="done"], #sysbuild[data-mode="failed"], #sysbuild[data-mode="available"] { display: flex; }
+#sysbuild .label { font-weight: 600; }
+#sbqueue:empty { display: none; }
+#sysbuild .track { display: none; position: relative; width: 72px; height: 4px; overflow: hidden;
+  background: color-mix(in srgb, $color_bar 35%, var(--blk)); }
+#sysbuild[data-mode="running"] .track { display: block; }
+#sysbuild .fill { position: absolute; top: 0; bottom: 0; left: 0; width: calc(var(--p, 0) * 100%); background: $color_bar;
+  transition: width 400ms ease; }
+#sysbuild.moving .fill { width: 28%; animation: sb-slide 1.2s ease-in-out infinite; }
+@keyframes sb-slide { from { transform: translateX(-100%); } to { transform: translateX(360%); } }
+@media (prefers-reduced-motion: reduce) { #sysbuild.moving .fill { animation: none; width: 6%; } }
+#sysbuild[data-mode="running"], #sysbuild[data-mode="done"]:not(.fleeting), #sysbuild[data-mode="available"] { --blk: $color_focus; }
+#sysbuild[data-mode="failed"], #sysbuild[data-mode="failed"]:hover { --blk: $status_bad; }
+.right > .btn:nth-child(12) { z-index: 0; }

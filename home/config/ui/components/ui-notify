@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# ui-notify — notification component (rendered by mako, styled from tokens).
+#   ui-notify --title T [--body B] [--image PNG] [--open CMD] [--app NAME] [--urgent] [--replace KEY]
+# --image shows a picture in the notification; clicking opens it full size (unless --open is given).
+# --open runs CMD when the notification is clicked.
+# --replace KEY: a later notification with the same KEY replaces this one in place (e.g. one per Claude session).
+# tier: show
+# see: docs/ui-library.md → Components
+title=""; body=""; image=""; open=""; app="Desktop"; urgency="normal"; key=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --title) title="$2"; shift 2 ;;
+        --body) body="$2"; shift 2 ;;
+        --image) image="$2"; shift 2 ;;
+        --open) open="$2"; shift 2 ;;
+        --app) app="$2"; shift 2 ;;
+        --urgent) urgency="critical"; shift ;;
+        --replace) key="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -z "$title" ] && exit 1
+[ -n "$image" ] && [ -z "$open" ] && open="imv $(printf '%q' "$image")"
+
+args=(-a "$app" -u "$urgency")
+if [ -n "$image" ] && [ -f "$image" ]; then
+    # crop to fill a fixed box (full notification height) + transparent gutter on the right
+    . "$HOME/.config/ui/build/tokens.sh"
+    W=$UI_NOTIFY_IMAGE_W; H=$UI_NOTIFY_IMAGE_H; G=$UI_NOTIFY_GUTTER
+    mkdir -p "$HOME/.cache/ui-notify"
+    thumb="$HOME/.cache/ui-notify/$(date +%s%N).png"
+    magick "$image" -resize "${W}x${H}^" -gravity center -extent "${W}x${H}" \
+           -background none -gravity west -extent "$((W + G))x${H}" "$thumb" 2>/dev/null || thumb="$image"
+    find "$HOME/.cache/ui-notify" -name '*.png' -mmin +60 -delete 2>/dev/null
+    args+=(-i "$thumb" -h "string:image-path:$thumb" -c image)
+    # keep the text within the picture's height: at most ~2 lines of body
+    [ ${#body} -gt 84 ] && body="${body:0:82}…"
+fi
+
+# --replace: reuse the previous notification's id, and stop its click-waiter (else one click opens twice)
+state=""
+if [ -n "$key" ]; then
+    state="${XDG_RUNTIME_DIR:-/tmp}/ui-notify/$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' _)"
+    mkdir -p "$(dirname "$state")"
+    if [ -f "$state" ]; then
+        read -r old_id old_pid < "$state"
+        [ -n "$old_pid" ] && kill -- -"$old_pid" 2>/dev/null  # its process group (setsid)
+        [ -n "$old_id" ] && args+=(-r "$old_id")
+    fi
+    args+=(-p)  # print the id, saved below
+fi
+export UI_NOTIFY_STATE="$state"
+
+if [ -n "$open" ]; then
+    export OPEN_CMD="$open"
+    # wait for a click in the background so callers never block
+    setsid bash -c '
+        notify-send "$@" -A default=Open --wait | {
+            if [ -n "$UI_NOTIFY_STATE" ]; then read -r id; echo "$id $$" > "$UI_NOTIFY_STATE"; fi
+            read -r action
+            [ "$action" = default ] && exec sh -c "$OPEN_CMD"
+        }
+    ' _ "${args[@]}" "$title" "$body" >/dev/null 2>&1 &
+    disown
+else
+    id=$(notify-send "${args[@]}" "$title" "$body")
+    [ -n "$state" ] && echo "$id" > "$state"
+fi

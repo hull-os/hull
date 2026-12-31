@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""jobsearch — the job search: postings found, submitted, interviews, rejections and follow-ups (the Job Search app), as job refs.
+
+  jobsearch summary [--json]  how many leads are in each group (discovery: found, not approved; active: being worked on;
+                              history: applied, submitted, rejected, closed), applied in the last 7 and 30 days, deadlines
+                              in the next 7 days, and what waits on the owner (an active lead's next action, a follow-up
+                              whose date has come), best fit first
+  jobsearch ls [WORDS…] [--group G] [--status S] [--applied] [--since N] [--action] [--due N] [--sort fit|date] [--limit N] [--json]
+                              the leads that match, a line each: `job:ID "Company — Title"` (a ref, so a reply that
+                              quotes it shows chips), then status, fit, dates, remote, salary, next action.
+                              WORDS: all must be in the company, title or id (case ignored). G: discovery | active |
+                              history. S: a status's first word (submitted, rejected, interview, drafted, closed…).
+                              --applied: only what was applied to. --since N: applied (or, if never applied, found) in
+                              the last N days ("applied this week": --applied --since 7). --action: only what waits on
+                              the owner (as in summary). --due N: a posted deadline in the next N days. Sorted newest
+                              first (applied, else found), or best fit first with --sort fit; at most --limit (25)
+  jobsearch show ID [--json]  one lead in full: fit and why, verdict, the resume used, its packet's documents. ID: the id,
+                              or words that match one lead only
+  jobsearch open ID           open the posting in the browser
+  jobsearch [WORDS…] [OPTIONS]  the same as jobsearch ls; bare: jobsearch summary
+
+Read only. The data comes from the Job Search app's own local server (127.0.0.1:8765, which keeps the database's
+leads cached), or, when the app isn't running, from its last cache on disk (older; the output says how old). Never
+touches the database itself (its Supabase plan has a monthly transfer cap).
+One shape (@chris/ui JobData): id, title, company, status, group (discovery | active | history), fit (0-100), fitBand,
+salary, remote (remote | hybrid | onsite | unstated), remoteScope, locations, dateFound, dateApplied, applyBy,
+nextAction, url (the posting); show adds fitReason, verdict, resume, docs. `ls --json`: {total, matched, source, asOf,
+jobs}; `summary --json`: {total, groups, history, applied7, applied30, found7, due7, action,
+followups, source, asOf, waiting}.
+tier: read
+tier do: open
+card ls, summary: jobs
+run-by: ref (the job kind), the local agent, Claude
+see: docs/local-agent.md → The agent service
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+API = "http://127.0.0.1:8765/api/leads"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "application-harness"
+CACHE = DATA / "app-leads-cache-v4.json"
+GROUPS = ("discovery", "active", "history")
+ACTIVE = ("approved", "drafted", "waiting", "reviewed", "shortlisted", "interview", "active")
+HISTORY = ("applied", "submitted", "rejected", "dead", "closed", "declined")
+
+
+def group_of(status: str) -> str:
+    """PROCEDURE.md → Status groups: only the leading word counts; anything unknown is Discovery."""
+    w = (status or "").split(" - ")[0].strip().split(" ")[0].lower()
+    return "active" if w in ACTIVE else "history" if w in HISTORY else "discovery"
+
+
+def from_api(r: dict) -> dict:
+    """The app's lead, in JobData's shape. The id without the packet folder's `applications/` (the server adds it for a
+    lead that has a packet, its cache doesn't): one id either way, and a shorter ref."""
+    return {"id": r["id"].removeprefix("applications/"), "title": r.get("title") or "", "company": r.get("company") or "", "status": r.get("status") or "",
+            "group": r.get("group") or group_of(r.get("status") or ""), "fit": r.get("fit"), "fitBand": r.get("fitBand"),
+            "salary": None if (r.get("salary") or "").lower() in ("not stated", "unstated", "none") else r.get("salary"), "remote": r.get("remote"), "remoteScope": r.get("remoteScope"),
+            "locations": [l for l in r.get("locations") or [] if l and l != "not stated"], "dateFound": r.get("dateFound"),
+            "dateApplied": r.get("dateApplied"), "applyBy": r.get("applyBy"), "nextAction": r.get("nextAction"),
+            "url": r.get("sourceUrl"), "fitReason": r.get("fitReason"), "verdict": r.get("verdict"),
+            "resume": r.get("resume"), "docs": [d.get("label") for d in r.get("docs") or [] if isinstance(d, dict)]}
+
+
+def from_cache(r: dict, docs: list) -> dict:
+    return from_api({"id": r["id"], "title": r.get("title"), "company": r.get("company"), "status": r.get("status"),
+                     "fit": r.get("fit"), "fitBand": r.get("fit_band"), "salary": r.get("salary_range"),
+                     "remote": r.get("remote"), "remoteScope": r.get("remote_scope"), "locations": r.get("locations"),
+                     "dateFound": r.get("date_found"), "dateApplied": r.get("date_applied"), "applyBy": r.get("apply_by"),
+                     "nextAction": r.get("next_action"), "sourceUrl": r.get("public_url") or r.get("source_url"),
+                     "fitReason": r.get("fit_reason"), "verdict": r.get("verdict"), "resume": r.get("resume_used"),
+                     "docs": [{"label": d} for d in docs]})
+
+
+def load() -> tuple[list[dict], str, str]:
+    """(leads, source, as of): the app's server when it answers, else its cache file."""
+    try:
+        with urllib.request.urlopen(API, timeout=15) as f:
+            rows = json.load(f)["leads"]
+        return [clean(from_api(r)) for r in rows], "app", dt.datetime.now().isoformat(timespec="minutes")
+    except Exception:  # noqa: BLE001 - the app is closed or its database is down: the cache
+        pass
+    try:
+        c = json.loads(CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit("jobsearch: the Job Search app isn't running and has no cache yet (open it once: ui-window open application-harness)")
+    at = dt.datetime.fromtimestamp(CACHE.stat().st_mtime).isoformat(timespec="minutes")
+    docs = c.get("docs") or {}
+    return [clean(from_cache(r, docs.get(i) or [])) for i, r in (c.get("rows") or {}).items()], "cache", at
+
+
+def clean(j: dict) -> dict:
+    """Empty strings and lists left out (the card and the JSON carry only what is known)."""
+    return {k: v for k, v in j.items() if v not in (None, "", [], False)}
+
+
+def day(s) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(str(s)[:10])
+    except ValueError:
+        return None
+
+
+def when(j: dict) -> dt.date | None:
+    return day(j.get("dateApplied") or "") or day(j.get("dateFound") or "")
+
+
+FOLLOW = re.compile(r"^follow up (\d{4}-\d{2}-\d{2})")
+
+
+def waiting(j: dict) -> bool:
+    """A next action is waiting on the owner: any but `none - …` on an active lead; on one applied to, only a follow-up
+    whose date has come ("Follow up 2027-01-04 if no reply"). Not discovery's "Chris to review (auto-sourced…)": every
+    new lead says that (the discovery count is that backlog)."""
+    n = (j.get("nextAction") or "").strip().lower()
+    if not n or n.startswith("none") or j["group"] == "discovery":
+        return False
+    if j["group"] == "active":
+        return True
+    m = FOLLOW.match(n)
+    return bool(m) and (day(m.group(1)) or dt.date.max) <= dt.date.today()
+
+
+def due_in(j: dict, today: dt.date) -> int | None:
+    d = day(j.get("applyBy") or "")
+    return (d - today).days if d and j["group"] != "history" else None
+
+
+def label(j: dict) -> str:
+    return f'{j["company"]} — {j["title"]}'.strip(" —") or j["id"]
+
+
+def ref(j: dict) -> str:
+    return f'job:{j["id"]} "' + label(j).replace('"', "'") + '"'
+
+
+def line(j: dict, today: dt.date) -> str:
+    bits = [j.get("status"), f'fit {j["fit"]}' if j.get("fit") is not None else None,
+            f'applied {j["dateApplied"]}' if j.get("dateApplied") else f'found {j["dateFound"]}' if j.get("dateFound") else None,
+            f'apply by {j["applyBy"]}' if j.get("applyBy") and j["group"] != "history" else None,
+            " ".join(x for x in (j.get("remote"), j.get("remoteScope")) if x and x != "unstated") or None,
+            j.get("salary"), f'next: {j["nextAction"][:90]}' if waiting(j) else None]
+    return f"{ref(j)}  " + " · ".join(b for b in bits if b)
+
+
+def match(jobs: list[dict], a, today: dt.date) -> list[dict]:
+    words = [w.lower() for w in a.words]
+    out = []
+    for j in jobs:
+        hay = f'{j["company"]} {j["title"]} {j["id"]}'.lower()
+        if any(w not in hay for w in words):
+            continue
+        if a.group and j["group"] != a.group:
+            continue
+        if a.status and not j["status"].lower().startswith(a.status.lower()):
+            continue
+        if a.applied and not j.get("dateApplied"):
+            continue
+        if a.since is not None and not ((w := when(j)) and (today - w).days <= a.since):
+            continue
+        if a.action and not waiting(j):
+            continue
+        if a.due is not None and not ((d := due_in(j, today)) is not None and 0 <= d <= a.due):
+            continue
+        out.append(j)
+    if a.sort == "fit":
+        out.sort(key=lambda j: (-(j.get("fit") or -1), j["id"]))
+    else:
+        out.sort(key=lambda j: (when(j) or dt.date.min, j.get("fit") or 0), reverse=True)
+    return out
+
+
+BRIEF = ("id", "title", "company", "status", "group", "fit", "fitBand", "salary", "remote", "remoteScope", "locations",
+         "dateFound", "dateApplied", "applyBy", "nextAction", "url")
+
+
+def brief(j: dict) -> dict:
+    return {k: j[k] for k in BRIEF if k in j}
+
+
+def cmd_ls(a):
+    jobs, source, at = load()
+    today = dt.date.today()
+    hits = match(jobs, a, today)
+    shown = hits[: max(1, min(a.limit, 200))]
+    if a.json:
+        print(json.dumps({"total": len(jobs), "matched": len(hits), "source": source, "asOf": at, "jobs": [brief(j) for j in shown]}))
+        return 0
+    print(f"{len(hits)} of {len(jobs)} leads match" + (f"; the newest {len(shown)}" if len(shown) < len(hits) else "") + note(source, at))
+    for j in shown:
+        print(line(j, today))
+    return 0
+
+
+def note(source: str, at: str) -> str:
+    return "" if source == "app" else f" (the Job Search app isn't running: its cache of {at.replace('T', ' ')})"
+
+
+def summarize(jobs: list[dict], today: dt.date) -> dict:
+    groups = {g: sum(j["group"] == g for j in jobs) for g in GROUPS}
+    hist = {}
+    for j in jobs:
+        if j["group"] == "history":
+            w = j["status"].split(" - ")[0].split(" ")[0].lower()
+            hist[w] = hist.get(w, 0) + 1
+    applied = [d for j in jobs if (d := day(j.get("dateApplied") or ""))]
+    wait = sorted((j for j in jobs if waiting(j)), key=lambda j: (j["group"] != "active", -(j.get("fit") or 0)))
+    return {"total": len(jobs), "groups": groups, "history": dict(sorted(hist.items(), key=lambda kv: -kv[1])),
+            "applied7": sum((today - d).days <= 7 for d in applied), "applied30": sum((today - d).days <= 30 for d in applied),
+            "found7": sum(1 for j in jobs if (d := day(j.get("dateFound") or "")) and (today - d).days <= 7),
+            "due7": sum(1 for j in jobs if (d := due_in(j, today)) is not None and 0 <= d <= 7),
+            "action": len(wait), "followups": sum(j["group"] == "history" for j in wait), "waiting": [brief(j) for j in wait[:12]]}
+
+
+def cmd_summary(a):
+    jobs, source, at = load()
+    today = dt.date.today()
+    s = summarize(jobs, today)
+    if a.json:
+        print(json.dumps(s | {"source": source, "asOf": at}))
+        return 0
+    g = s["groups"]
+    print(f'{s["total"]} leads: {g["discovery"]} in discovery, {g["active"]} active, {g["history"]} in history' + note(source, at))
+    print("history: " + ", ".join(f"{n} {w}" for w, n in s["history"].items()))
+    print(f'applied: {s["applied7"]} in the last 7 days, {s["applied30"]} in the last 30; found this week: {s["found7"]}; '
+          f'deadlines in the next 7 days: {s["due7"]}')
+    print(f'waiting on you: {s["action"]} ({s["action"] - s["followups"]} active leads with a next step, {s["followups"]} '
+          f'follow-ups whose date has come)' + (f'; the first {len(s["waiting"])}:' if s["waiting"] else ""))
+    for j in s["waiting"]:
+        print(line(j, today))
+    return 0
+
+
+def find_one(jobs: list[dict], key: str) -> dict:
+    key = key.strip().removeprefix("job:").removeprefix("applications/")
+    exact = [j for j in jobs if j["id"] == key]
+    if exact:
+        return exact[0]
+    ws = key.lower().split()
+    hits = [j for j in jobs if all(w in f'{j["company"]} {j["title"]} {j["id"]}'.lower() for w in ws)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        sys.exit(f"jobsearch: no lead matches {key!r} (jobsearch ls WORDS to search)")
+    sys.exit(f"jobsearch: {len(hits)} leads match {key!r}; say which:\n" + "\n".join(line(j, dt.date.today()) for j in hits[:10]))
+
+
+def cmd_show(a):
+    jobs, source, at = load()
+    j = find_one(jobs, " ".join(a.id))
+    if a.json:
+        print(json.dumps(j))
+        return 0
+    print(line(j, dt.date.today()) + note(source, at))
+    for k, name in (("fitReason", "fit"), ("verdict", "verdict"), ("locations", "where"), ("resume", "resume"),
+                    ("docs", "packet"), ("nextAction", "next"), ("url", "posting")):
+        if j.get(k):
+            print(f"  {name}: " + (", ".join(j[k]) if isinstance(j[k], list) else str(j[k])))
+    return 0
+
+
+def cmd_open(a):
+    jobs, _, _ = load()
+    j = find_one(jobs, " ".join(a.id))
+    if not j.get("url"):
+        sys.exit(f"jobsearch: {ref(j)} has no posting link")
+    subprocess.Popen(["xdg-open", j["url"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print(f"opened the posting of {ref(j)}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="jobsearch", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("summary")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_summary)
+    s = sub.add_parser("ls")
+    s.add_argument("words", nargs="*")
+    s.add_argument("--group", choices=GROUPS)
+    s.add_argument("--status")
+    s.add_argument("--applied", action="store_true")
+    s.add_argument("--since", type=int, metavar="DAYS")
+    s.add_argument("--action", action="store_true")
+    s.add_argument("--due", type=int, metavar="DAYS")
+    s.add_argument("--sort", choices=("date", "fit"), default="date")
+    s.add_argument("--limit", type=int, default=25)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    for name, fn in (("show", cmd_show), ("open", cmd_open)):
+        s = sub.add_parser(name)
+        s.add_argument("id", nargs="+")
+        if name == "show":
+            s.add_argument("--json", action="store_true")
+        s.set_defaults(fn=fn)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = ["summary"]
+    elif argv[0] not in ("summary", "ls", "show", "open", "-h", "--help"):
+        argv = ["ls", *argv]   # `jobsearch --applied --since 7`, `jobsearch cohere`: a search
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

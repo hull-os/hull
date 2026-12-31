@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# ui-fullscreen [toggle] — full screen for the focused window, keeping its tabs.
+# "Full screen" here is Hyprland's maximized mode: the window fills the desktop under the bar and
+# keeps its tab strip (real fullscreen hides the tabs; apps still get it on their own, e.g. F11, videos).
+# If the window is in real fullscreen, toggle drops it back to normal.
+# tier: show
+# run-by: SUPER+F (hyprland.lua)
+# see: docs/ui-library.md → Components
+set -eu
+fs=$(hyprctl activewindow -j | jq -r '.fullscreen // 0')
+if [ "$fs" = 2 ]; then
+    hyprctl dispatch 'hl.dsp.window.fullscreen({mode="fullscreen"})' >/dev/null
+else
+    hyprctl dispatch 'hl.dsp.window.fullscreen({mode="maximized"})' >/dev/null
+fi

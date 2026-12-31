@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# claude-notify — Claude Code hook → desktop notification (ui-notify). Reads the hook JSON on stdin.
+#   Stop:          "Claude finished" + first line of the reply; click opens the thread.
+#                  If the reply mentions an image file (e.g. ~/Pictures/Screenshots/x.png), it is shown in the
+#                  notification and a click opens it full size.
+#   Notification:  Claude needs your input (permission prompt / question)
+# tier: show
+# run-by: Claude Code hooks Stop, Notification (home/claude/settings.json)
+# see: docs/claude.md → Talking to it
+in=$(cat)
+# one notification per Claude session: a new one replaces the last (an updated message, not a pile)
+session=$(jq -r '.session_id // "claude"' <<<"$in")
+event=$(jq -r '.hook_event_name // empty' <<<"$in")
+open="$HOME/.config/ui/apps/claude-session --account ${CLAUDE_ACCOUNT:-$("$HOME/.local/bin/hull-accounts" default)} view"  # the thread this hook ran in
+notify="$HOME/.config/ui/components/ui-notify"
+
+clean() { sed -E 's/\*\*|`|^#+ *|^[-*] +//g' | tr -s ' ' | cut -c1-160; }
+
+sound="$HOME/.config/ui/components/ui-sound"
+case "$event" in
+    Stop)
+        "$sound" done >/dev/null 2>&1 &
+        text=$(jq -r '.last_assistant_message // empty' <<<"$in")
+        if [ -z "$text" ]; then
+            t=$(jq -r '.transcript_path // empty' <<<"$in")
+            [ -f "$t" ] && text=$(tail -n 400 "$t" | jq -rs '[.[] | select(.type == "assistant") | .message.content[]? | select(.type == "text") | .text] | last // empty')
+        fi
+        line=$(printf '%s\n' "$text" | grep -m1 -v '^[[:space:]]*$' | clean)
+        # attach media: the last existing image file the reply mentions (e.g. a screenshot of the result)
+        img=""
+        while IFS= read -r f; do
+            f="${f/#\~/$HOME}"
+            [ -f "$f" ] && img="$f"
+        done < <(printf '%s\n' "$text" | grep -oE '(~|/)[^[:space:]`"()<>]+\.(png|jpe?g|webp|gif)' )
+        if [ -n "$img" ]; then
+            line=$(printf '%s' "$line" | sed -E 's#[[:space:]]*(Screenshot:)?[[:space:]]*(~|/)[^[:space:]]+\.(png|jpe?g|webp|gif)##g')
+            "$notify" --app Claude --replace "claude-$session" --title "Claude finished" --body "${line:-Done.}" --image "$img"
+        else
+            "$notify" --app Claude --replace "claude-$session" --title "Claude finished" --body "${line:-Done.}" --open "$open"
+        fi
+        ;;
+    Notification)
+        "$sound" attention >/dev/null 2>&1 &
+        msg=$(jq -r '.message // "Claude needs your input"' <<<"$in" | clean)
+        "$notify" --app Claude --replace "claude-$session" --urgent --title "Claude is waiting" --body "$msg" --open "$open"
+        ;;
+esac
+exit 0

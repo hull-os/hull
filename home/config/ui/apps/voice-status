@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# voice-status — recording state for waybar's custom/voice (JSON).
+# tier: read
+# run-by: waybar (the fallback bar)
+# see: docs/desktop.md → Top bar
+V="$HOME/.local/share/ui-voice"
+if [ -f "$V/listen.pid" ] && kill -0 "$(cat "$V/listen.pid")" 2>/dev/null; then
+    printf '{"text":"","class":"recording","tooltip":"Listening… click to send to Claude"}\n'
+else
+    printf '{"text":"","class":"idle","tooltip":"Talk to Claude"}\n'
+fi
