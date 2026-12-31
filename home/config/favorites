@@ -1,0 +1,15 @@
+# Favourites — used by the + tab button and the start menu on the bar.
+# One per line:   Name = command | window class | single
+#   window class (optional): the app's icon in the menu (hyprctl clients shows classes)
+#   single (optional): the app allows only one window; while one is open the menu shows it dimmed, not clickable
+# Commands run from Hyprland, whose PATH has no ~/.local/bin: write those with their full path.
+
+Terminal       = kitty                                 | kitty
+Claude Code    = ~/.local/bin/claude-session view      | claude-view
+Browser        = chromium                              | chromium-browser
+Files          = browse                                | browse
+planner        = personal-calendar                     | personal-calendar    | single
+Assistant      = assistant                             | assistant            | single
+Settings       = settings                              | settings             | single
+System monitor = kitty btop                            | kitty
+Neovim         = kitty nvim                            | kitty

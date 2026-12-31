@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+"""ui-map — the system map: what every command on this desktop is, how to use it and how risky it is.
+
+    ui-map                  build: read every command's header, write ~/.config/ui/build/map.json,
+                            regenerate the tables between <!-- ui-map:NAME --> markers in the docs, and add a
+                            Read()/Edit() deny rule to home/claude/settings.json for every never-read path missing one
+    ui-map --check          change nothing; list every problem, exit with how many (for system-check)
+    ui-map --merge          only rewrite map.json (the installed apps' maps merged in; no docs): sysbuild runs it
+                            after a switch that changed an app's map
+    ui-map ls [--tier T] [--kind K] [--json]    the commands, one per line
+    ui-map show NAME [--json]                   one command: its header, tier, what runs it, where it's documented
+
+Reads headers from home/config/ui/components, home/config/ui/apps, bin (and ui-build), never runs them. Header
+format, tiers and touches: docs/system-map.md. MCP servers are declared in home/config/ui/mcp/<server>.toml (every tool
+with its tier and touches) and go in under "mcp"; the build and --check ask each declared server for its tool list
+(cached until the server's code changes) and report a tool that isn't declared, or is declared but no longer offered. App maps installed by Nix packages (share/ui-map/<app>.json in the
+system or user profile) are merged in under "apps". The never-read list (home/claude/never-read.toml: files no
+agent may open) goes in under "never_read"; deny rules are only ever added, never removed.
+
+tier: do
+tier read: --check, ls, show
+see: docs/system-map.md
+"""
+import json
+import tomllib
+import os
+import re
+import sys
+
+HOME = os.path.expanduser("~")
+REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "../../../.."))
+OUT = os.path.join(HOME, ".config/ui/build/map.json")
+LOCAL_BIN = os.path.join(HOME, ".local/bin")
+
+KINDS = ["component", "app", "command"]
+SOURCES = [("home/config/ui/components", "component"), ("home/config/ui/apps", "app"), ("bin", "command")]
+EXTRA = {"home/config/ui/build.py": ("ui-build", "component")}  # path: (name, kind) for files not named as run
+# Commands Nix builds and installs system-wide (on PATH for everyone): the header is the package file's first comment
+# block (no shebang). path: name
+PACKAGED = {"nixos/pkgs/fileop/default.nix": "fileop", "nixos/pkgs/agentd/default.nix": "agentd",
+            "nixos/pkgs/agent/default.nix": "agent",
+            "nixos/pkgs/webapp/default.nix": "webapp",
+            "nixos/pkgs/starmade/default.nix": "starmade"}
+# Folders of scripts Nix installs system-wide (each script's own shebang header): name = file name
+PACKAGED_DIRS = ["nixos/pkgs/sysadmin"]
+NEVER_READ = "home/claude/never-read.toml"
+MCP_DIR = "home/config/ui/mcp"
+MCP_CACHE = os.path.join(HOME, ".cache/ui-map/mcp")
+SETTINGS = "home/claude/settings.json"
+DOCS = ["docs/ui-library.md", "docs/system-map.md"]
+# The release image ships no docs/ (release/manifest.toml), nor the owner's own apps, Claude settings or agentic browser: checks
+# that point at those are skipped there.
+IMAGE = not os.path.isdir(os.path.join(REPO, "docs"))
+APP_MAP_DIRS = ["/run/current-system/sw/share/ui-map", f"/etc/profiles/per-user/{os.environ.get('USER', '')}/share/ui-map",
+                os.path.join(HOME, ".nix-profile/share/ui-map")]
+
+TIERS = {
+    "read": "only looks and reports (may write its own output or cache file)",
+    "show": "puts something in front of the owner or asks them",
+    "do": "changes something on this machine that can be put back",
+    "apply": "rebuilds, pushes, powers off, or hard to undo: needs the owner's approval",
+    "pay": "spends money or credits: needs the owner's approval with the amount",
+}
+TOUCHES = {"screen", "mic", "camera", "secrets", "network", "money"}
+TAG = re.compile(r"^(tier|tier [a-z]+|touches|run-by|see|undo|undo [a-z][a-z0-9, -]*|before|after|dry-run|card|card [a-z-][a-z0-9, -]*):\s*(.*)$")
+# the card a call becomes: one grammar and one list of kinds, the agent's own (nixos/pkgs/agent/agent_cards.py)
+sys.path.insert(0, os.path.join(REPO, "nixos", "pkgs", "agent"))
+import agent_cards  # noqa: E402
+UNDO_VARS = re.compile(r"\{([^}]*)\}")  # {before} {after} {by} {1}…{9} {args}
+MARK = re.compile(r"(<!-- ui-map:([a-z-]+) -->\n)(.*?)(<!-- ui-map:end -->)", re.S)
+
+
+# ---- reading headers ----
+
+def header_lines(path, shebang=True):
+    """The header: the first '#' comment block after the shebang (from line 1 when the file has none, e.g. a
+    package's default.nix), or the module docstring."""
+    try:
+        lines = open(path, encoding="utf-8").read().split("\n")
+    except (UnicodeDecodeError, OSError):
+        return None
+    if not shebang:
+        lines = [""] + lines  # the block then starts at "line 1", as after a shebang
+    if len(lines) < 2:
+        return None
+    if lines[1].startswith('"""'):
+        block, first = [], lines[1][3:]
+        if first.rstrip().endswith('"""'):
+            return [first.rstrip()[:-3]]
+        block.append(first)
+        for x in lines[2:]:
+            if x.rstrip().endswith('"""'):
+                block.append(x.rstrip()[:-3])
+                return block
+            block.append(x)
+        return None
+    block = []
+    for x in lines[1:]:
+        if not x.startswith("#"):
+            break
+        block.append(x[2:] if x.startswith("# ") else x[1:])
+    return block or None
+
+
+def check_see(rel, val, problems):
+    """A `see:` value: a doc page relative to ~/system, optionally ' → ' and the start of one of its headings."""
+    if IMAGE:
+        return   # nothing to point at
+    page, _, section = val.partition(" → ")
+    p = os.path.join(REPO, page)
+    if not os.path.isfile(p):
+        problems.append(f"{rel}: see: {page} doesn't exist")
+    elif section and not any(l.startswith("#") and l.lstrip("#").strip().startswith(section)
+                             for l in open(p, encoding="utf-8")):
+        problems.append(f"{rel}: see: no heading starting {section!r} in {page}")
+
+
+def parse(rel, name, kind, problems):
+    path = os.path.join(REPO, rel)
+    e = {"name": name, "kind": kind, "path": rel, "summary": "", "help": [], "tier": None, "tiers": {},
+         "touches": [], "run_by": None, "see": None, "undo": [], "before": None, "after": None, "dry_run": None,
+         "cards": []}
+    block = header_lines(path, shebang=rel not in PACKAGED)
+    if not block:
+        problems.append(f"{rel}: no header (docs/system-map.md → The header)")
+        return e
+    while block and not block[-1].strip():
+        block.pop()
+    first = block[0].strip()
+    if not first.startswith(name) or " — " not in first:
+        problems.append(f"{rel}: line 1 must be '{name} … — summary', is: {first[:60]!r}")
+    else:
+        e["summary"] = first.split(" — ", 1)[1].strip().rstrip(".")
+    # tags are the trailing lines of the header
+    n = len(block)
+    while n > 1 and TAG.match(block[n - 1].strip()):
+        n -= 1
+    body, tags = block[1:n], [b.strip() for b in block[n:]]
+    for b in body:
+        if TAG.match(b.strip()):
+            problems.append(f"{rel}: tag {b.strip()[:30]!r} must be with the other tags at the end of the header")
+    while body and not body[0].strip():
+        body.pop(0)
+    while body and not body[-1].strip():
+        body.pop()
+    e["help"] = body
+    for t in tags:
+        key, val = TAG.match(t).groups()
+        if key == "tier":
+            if e["tier"]:
+                problems.append(f"{rel}: more than one 'tier:'")
+            e["tier"] = val
+            if val not in TIERS:
+                problems.append(f"{rel}: unknown tier {val!r} (one of {', '.join(TIERS)})")
+        elif key.startswith("tier "):
+            sub = key[5:]
+            if sub not in TIERS:
+                problems.append(f"{rel}: unknown tier {sub!r} in '{key}:'")
+            e["tiers"][sub] = [v.strip() for v in val.split(",") if v.strip()]
+        elif key == "touches":
+            e["touches"] = [v.strip() for v in val.split(",") if v.strip()]
+            for v in e["touches"]:
+                if v not in TOUCHES:
+                    problems.append(f"{rel}: unknown touches {v!r} (one of {', '.join(sorted(TOUCHES))})")
+        elif key == "run-by":
+            e["run_by"] = val
+        elif key == "see":
+            e["see"] = val
+            check_see(rel, val, problems)
+        elif key in ("before", "after"):
+            e[key] = val
+        elif key == "dry-run":
+            e["dry_run"] = val
+            for var in UNDO_VARS.findall(val):
+                if not (var in ("by", "args") or var.isdigit() and var != "0"):
+                    problems.append(f"{rel}: dry-run: unknown {{{var}}} (by, args, 1…9)")
+        elif key == "undo" or key.startswith("undo "):
+            when = [v.strip() for v in key[5:].split(",") if v.strip()] or None
+            e["undo"].append({"when": when, "run": val})
+        elif key == "card" or key.startswith("card "):
+            r, problem = agent_cards.parse(key[5:], val)
+            if problem:
+                problems.append(f"{rel}: {problem}")
+            elif any((x.get("when") or None) == (r.get("when") or None) or set(x.get("when") or []) & set(r.get("when") or [])
+                     for x in e["cards"]):
+                problems.append(f"{rel}: card: more than one line for {', '.join(r.get('when') or ['every call'])}")
+            else:
+                e["cards"].append(r)
+    for u in e["undo"]:
+        for var in UNDO_VARS.findall(u["run"]):
+            if not (var in ("by", "args") or var.isdigit() and var != "0" or var in ("before", "after") and e[var]):
+                problems.append(f"{rel}: undo: unknown {{{var}}} (before, after (each needs its line), by, args, 1…9)")
+    if not e["tier"]:
+        problems.append(f"{rel}: no 'tier:' line")
+    return e
+
+
+def collect(problems):
+    found = []
+    for d, kind in SOURCES:
+        for root, dirs, files in os.walk(os.path.join(REPO, d)):
+            dirs[:] = [x for x in dirs if x != "__pycache__"]
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                if os.access(p, os.X_OK) and not os.path.islink(p):
+                    found.append((os.path.relpath(p, REPO), f, kind))
+    for rel, (name, kind) in EXTRA.items():
+        found.append((rel, name, kind))
+    for rel, name in PACKAGED.items():
+        if IMAGE and not os.path.exists(os.path.join(REPO, rel)):
+            continue   # the owner's own packages are not in the release
+        found.append((rel, name, "command"))
+    for d in PACKAGED_DIRS:
+        for f in sorted(os.listdir(os.path.join(REPO, d))):
+            p = os.path.join(REPO, d, f)
+            if os.access(p, os.X_OK) and os.path.isfile(p):
+                found.append((os.path.join(d, f), f, "command"))
+    cmds = [parse(rel, name, kind, problems) for rel, name, kind in sorted(found, key=lambda x: (KINDS.index(x[2]), x[1]))]
+    seen = {}
+    for c in cmds:
+        if c["name"] in seen:
+            problems.append(f"{c['path']}: name {c['name']!r} also used by {seen[c['name']]}")
+        seen[c["name"]] = c["path"]
+    # what's on PATH (~/.local/bin links); a link into the repo must point at a mapped command
+    by_real = {os.path.realpath(os.path.join(REPO, c["path"])): c for c in cmds}
+    for c in cmds:
+        c["on_path"] = c["path"] in PACKAGED or os.path.dirname(c["path"]) in PACKAGED_DIRS  # installed system-wide by Nix
+    if os.path.isdir(LOCAL_BIN):
+        for f in sorted(os.listdir(LOCAL_BIN)):
+            p = os.path.join(LOCAL_BIN, f)
+            if not os.path.islink(p):
+                continue
+            real = os.path.realpath(p)
+            if real in by_real:
+                by_real[real]["on_path"] = True
+            elif real.startswith(REPO + os.sep):
+                what = "is missing" if not os.path.exists(real) else "has no entry in the map"
+                problems.append(f"~/.local/bin/{f} → {os.path.relpath(real, REPO)}, which {what}")
+    for c in cmds:  # how to run it: by name if it's on PATH, else its live path
+        if c["on_path"]:
+            c["live"] = c["name"]
+        elif c["path"].startswith("home/config/ui/"):
+            c["live"] = "~/.config/ui/" + c["path"][len("home/config/ui/"):]
+        else:
+            c["live"] = "~/system/" + c["path"]
+    return cmds
+
+
+DOORS = "home/config/ui/doors.toml"
+PLACES = "home/config/ui/places.toml"
+SHELL = "home/config/ui/shell.toml"
+
+
+def shell_allow(problems):
+    """The shell tool's read-only allowlist: {program: {subcommands, deny, max_args}} (shell.toml)."""
+    try:
+        doc = tomllib.load(open(os.path.join(REPO, SHELL), "rb"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        problems.append(f"{SHELL}: {err}")
+        return {}
+    out = {}
+    for prog, rule in (doc.get("programs") or {}).items():
+        bad = set(rule) - {"subcommands", "deny", "max_args"}
+        if bad:
+            problems.append(f"{SHELL}: {prog}: unknown {', '.join(sorted(bad))} (subcommands, deny, max_args)")
+        if "/" in prog:
+            problems.append(f"{SHELL}: {prog}: a program name, not a path")
+        out[prog] = {"subcommands": rule.get("subcommands"), "deny": rule.get("deny", []), "max_args": rule.get("max_args")}
+    return out
+
+
+
+def doors(problems):
+    """{app: [command…]}: each app's outside door (doors.toml)."""
+    try:
+        doc = tomllib.load(open(os.path.join(REPO, DOORS), "rb"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        problems.append(f"{DOORS}: {err}")
+        return {}
+    out = {}
+    for app, d in doc.items():
+        cmd = d.get("command") if isinstance(d, dict) else None
+        if not (isinstance(cmd, list) and cmd and all(isinstance(c, str) for c in cmd)):
+            problems.append(f"{DOORS}: [{app}] needs command = [\"program\", \"args\"…]")
+            continue
+        out[app] = cmd
+    return out
+
+
+def check_places(apps, problems):
+    """places.toml (ui-window open APP --at PLACE): each app's open/item commands and places are well formed."""
+    try:
+        doc = tomllib.load(open(os.path.join(REPO, PLACES), "rb"))
+    except FileNotFoundError:
+        return
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        problems.append(f"{PLACES}: {err}")
+        return
+    words = lambda v: isinstance(v, list) and v and all(isinstance(x, str) for x in v)
+    for app, d in doc.items():
+        if not isinstance(d, dict) or not (d.get("open") or d.get("item")):
+            problems.append(f"{PLACES}: [{app}] needs open = [...] with {{place}} or item = [...] with {{item}}")
+            continue
+        if d.get("open") is not None and not (words(d["open"]) and any("{place}" in x for x in d["open"])):
+            problems.append(f"{PLACES}: [{app}] open must be [program, args…] with {{place}}")
+        if d.get("item") is not None and not (words(d["item"]) and any("{item}" in x for x in d["item"]) and d.get("item_is")):
+            problems.append(f"{PLACES}: [{app}] item must be [program, args…] with {{item}}, and item_is says what it is")
+        ps = d.get("places")
+        if d.get("open") and not (ps == "views" or words(ps)):
+            problems.append(f"{PLACES}: [{app}] places must be [ids…] or \"views\"")
+        if ps == "views" and not any(e.get("kind") == "view" for e in (apps.get(app) or {}).get("entries", [])):
+            problems.append(f"{PLACES}: [{app}] places = \"views\" but its app map declares no views")
+        if d.get("item_like"):
+            try:
+                re.compile(d["item_like"])
+            except re.error as err:
+                problems.append(f"{PLACES}: [{app}] item_like: {err}")
+
+
+def app_maps(problems=None):
+    problems = [] if problems is None else problems
+    door = doors(problems)
+    apps = {}
+    for d in APP_MAP_DIRS:
+        if os.path.isdir(d):
+            for f in sorted(os.listdir(d)):
+                if f.endswith(".json") and f[:-5] not in apps:
+                    try:
+                        apps[f[:-5]] = json.load(open(os.path.join(d, f)))
+                    except (OSError, ValueError) as err:
+                        apps[f[:-5]] = {"error": str(err)}
+    for app, cmd in door.items():
+        if app in apps:
+            apps[app]["door"] = cmd
+        else:
+            problems.append(f"{DOORS}: [{app}] has no app map")
+    return apps
+
+
+# ---- never-read list ----
+
+def never_read(problems):
+    try:
+        items = tomllib.load(open(os.path.join(REPO, NEVER_READ), "rb")).get("path", [])
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        problems.append(f"{NEVER_READ}: {err}")
+        return []
+    out = []
+    for it in items:
+        p, why = it.get("path", ""), it.get("why", "")
+        if not p.startswith(("~/", "//", "**/")):
+            problems.append(f"{NEVER_READ}: path {p!r} must start with ~/, // or **/")
+            continue
+        if not why:
+            problems.append(f"{NEVER_READ}: path {p!r} has no why")
+        out.append({"path": p, "why": why})
+    return out
+
+
+def mount_aliases():
+    """[(a, b)]: one folder under two paths because of a bind mount (~/GitHub is /mnt/ssd/GitHub). Same as agentd's."""
+    try:
+        rows = [line.split() for line in open("/proc/self/mountinfo").read().splitlines()]
+    except OSError:
+        return []
+    unesc = lambda x: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x)
+    mounts = [(r[2], unesc(r[3]), unesc(r[4])) for r in rows if len(r) > 4]
+    whole = {}
+    for dev, root, target in mounts:
+        if root == "/":
+            whole.setdefault(dev, target)
+    out = []
+    for dev, root, target in mounts:
+        if root != "/" and dev in whole:
+            other = "/" + os.path.normpath(whole[dev] + root).lstrip("/")
+            if other != target:
+                out.append((target, other))
+    return out
+
+
+def deny_rules(items):
+    """Claude Code rules for the list: '**/x' is anchored at the root ('//**/x') so it matches in every folder. A path
+    inside a bind mount also gets a rule for its other path (~/GitHub/x is also //mnt/ssd/GitHub/x)."""
+    home = os.path.expanduser("~")
+    aliases = mount_aliases()
+    rules = []
+    for it in items:
+        pat = "//" + it["path"] if it["path"].startswith("**/") else it["path"]
+        pats = [pat]
+        full = home + pat[1:] if pat.startswith("~/") else pat[1:] if pat.startswith("//") else None
+        for x, y in aliases:
+            for a, b in ((x, y), (y, x)):
+                if full and (full == a or full.startswith(a + "/")):
+                    other = b + full[len(a):]
+                    pats.append("~" + other[len(home):] if other.startswith(home + "/") else "/" + other)
+        for q in pats:
+            rules += [f"Read({q})", f"Edit({q})"]
+    return rules
+
+
+def settings_missing(items, problems):
+    """(settings dict, rules missing from its permissions.deny)."""
+    if IMAGE and not os.path.exists(os.path.join(REPO, SETTINGS)):
+        return None, []   # the image's deny rules are Claude Code's managed settings (nixos/modules/harness-gate.nix)
+    try:
+        st = json.load(open(os.path.join(REPO, SETTINGS)))
+    except (OSError, ValueError) as err:
+        problems.append(f"{SETTINGS}: {err}")
+        return None, []
+    have = set(st.get("permissions", {}).get("deny", []))
+    return st, [r for r in deny_rules(items) if r not in have]
+
+
+def build_map(problems):
+    apps = app_maps(problems)
+    check_places(apps, problems)
+    return {
+        "$comment": "Generated by ui-map from the command headers (docs/system-map.md). Do not edit; run `ui-map`.",
+        "tiers": TIERS,
+        "touches": sorted(TOUCHES),
+        "commands": collect(problems),
+        "apps": apps,
+        "never_read": never_read(problems),
+        "mcp": mcp_servers(problems),
+        "shell": shell_allow(problems),
+    }
+
+
+# ---- MCP servers ----
+
+def mcp_servers(problems):
+    """{server: {command, see, tools: {name: {tier, tiers, touches}}}} from home/config/ui/mcp/*.toml."""
+    out = {}
+    d = os.path.join(REPO, MCP_DIR)
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if not f.endswith(".toml"):
+            continue
+        rel, name = f"{MCP_DIR}/{f}", f[:-5]
+        try:
+            doc = tomllib.load(open(os.path.join(d, f), "rb"))
+        except (OSError, tomllib.TOMLDecodeError) as err:
+            problems.append(f"{rel}: {err}")
+            continue
+        srv = doc.get("server", {})
+        cmd = srv.get("command")
+        if not (isinstance(cmd, list) and cmd and all(isinstance(c, str) for c in cmd)):
+            problems.append(f"{rel}: [server] command must be a list of strings")
+            cmd = []
+        if srv.get("see"):
+            check_see(rel, srv["see"], problems)
+        tools = {}
+        for t, spec in doc.get("tools", {}).items():
+            if not isinstance(spec, dict):
+                problems.append(f"{rel}: tool {t}: must be a table {{ tier = … }}")
+                continue
+            e = {"tier": spec.get("tier"), "tiers": {}, "touches": list(spec.get("touches", []))}
+            if e["tier"] not in TIERS:
+                problems.append(f"{rel}: tool {t}: unknown or missing tier {e['tier']!r} (one of {', '.join(TIERS)})")
+            for k, v in spec.items():
+                if k in ("tier", "touches"):
+                    continue
+                if k not in TIERS:
+                    problems.append(f"{rel}: tool {t}: unknown key {k!r} (tier, touches, or a lower tier: {', '.join(TIERS)})")
+                else:
+                    e["tiers"][k] = [x.strip() for x in str(v).split(",") if x.strip()]
+            for v in e["touches"]:
+                if v not in TOUCHES:
+                    problems.append(f"{rel}: tool {t}: unknown touches {v!r} (one of {', '.join(sorted(TOUCHES))})")
+            tools[t] = e
+        out[name] = {"path": rel, "command": cmd, "see": srv.get("see"), "tools": tools}
+    return out
+
+
+def mcp_fingerprint(cmd):
+    """What the server's tool list depends on: its program (a store path changes with every build) and, for a script,
+    the newest file beside it. Same fingerprint = the cached tool list is still right."""
+    parts = []
+    for c in cmd:
+        p = os.path.expanduser(c)
+        if os.path.isabs(p) and os.path.exists(p):
+            real = os.path.realpath(p)
+            parts.append(real)
+            if os.path.isfile(real) and not real.startswith("/nix/store/"):
+                folder = os.path.dirname(real)
+                parts.append(str(max((os.stat(os.path.join(folder, f)).st_mtime for f in os.listdir(folder)), default=0)))
+        else:
+            parts.append(c)
+    return "|".join(parts)
+
+
+def mcp_ask(cmd, timeout=30):
+    """Start the server over stdio, initialise, ask tools/list, stop it. The tool names, or an error string."""
+    import select
+    import subprocess
+    import time
+    try:
+        p = subprocess.Popen([os.path.expanduser(c) for c in cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+    except OSError as err:
+        return f"can't start it: {err}"
+
+    def send(msg):
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
+        p.stdin.flush()
+
+    def reply(i):
+        end = time.time() + timeout
+        while time.time() < end:
+            if select.select([p.stdout], [], [], 0.5)[0]:
+                line = p.stdout.readline()
+                if not line:
+                    return None
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("id") == i:
+                    return m
+        return None
+
+    try:
+        send({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                          "clientInfo": {"name": "ui-map", "version": "1"}}})
+        if not reply(1):
+            return "no answer to initialize"
+        send({"method": "notifications/initialized"})
+        send({"id": 2, "method": "tools/list"})
+        r = reply(2)
+        if not r or "result" not in r:
+            return "no tool list"
+        return sorted(t["name"] for t in r["result"].get("tools", []))
+    finally:
+        p.kill()
+
+
+def mcp_offered(name, cmd):
+    """The server's tool names, from the cache when its fingerprint still matches, else by asking it."""
+    fp = mcp_fingerprint(cmd)
+    cache = os.path.join(MCP_CACHE, f"{name}.json")
+    try:
+        c = json.load(open(cache))
+        if c.get("fingerprint") == fp:
+            return c["tools"]
+    except (OSError, ValueError, KeyError):
+        pass
+    tools = mcp_ask(cmd)
+    if isinstance(tools, list):
+        os.makedirs(MCP_CACHE, exist_ok=True)
+        with open(cache, "w") as f:
+            json.dump({"fingerprint": fp, "tools": tools}, f)
+    return tools
+
+
+def mcp_check(servers, problems):
+    """Every tool a declared server offers must be declared, and every declared tool offered."""
+    for name, s in servers.items():
+        if not s["command"]:
+            continue
+        if IMAGE and any(a.startswith(("~", "/")) and not os.path.exists(os.path.expanduser(a)) for a in s["command"][1:]):
+            continue   # a server that is not on the image (the agentic browser): nothing to ask
+        offered = mcp_offered(name, s["command"])
+        if not isinstance(offered, list):
+            problems.append(f"{s['path']}: couldn't list the server's tools ({offered})")
+            continue
+        for t in offered:
+            if t not in s["tools"]:
+                problems.append(f"{s['path']}: the server offers {t!r}, which isn't classified (add it with a tier)")
+        for t in s["tools"]:
+            if t not in offered:
+                problems.append(f"{s['path']}: {t!r} is declared but the server no longer offers it")
+
+
+# ---- doc tables ----
+
+def cell(s):
+    return (s or "").replace("|", "\\|")
+
+
+def tier_cell(c):
+    t = c["tier"] or "?"
+    low = "; ".join(f"{k}: {', '.join(v)}" for k, v in c["tiers"].items())
+    return t + (f" ({low})" if low else "") + (" · " + ", ".join(c["touches"]) if c["touches"] else "")
+
+
+def card_cell(r):
+    if not r.get("kind"):
+        return "none (the plain result)"
+    out = r["kind"] + (f" holding {r['holds']}" if r.get("holds") else "")
+    return out + (f": {' / '.join(r['labels'])}" if r.get("labels") else "")
+
+
+def table(cmds, with_kind=False):
+    head = "| Command | Tier · touches | What |" + (" Run by |" if with_kind else "")
+    rows = [head, "|---|---|---|" + ("---|" if with_kind else "")]
+    for c in cmds:
+        r = f"| `{c['name']}` | {cell(tier_cell(c))} | {cell(c['summary'])} |"
+        if with_kind:
+            r += f" {cell(c['run_by'] or '')} |"
+        rows.append(r)
+    return "\n".join(rows) + "\n"
+
+
+def blocks(m):
+    cmds = m["commands"]
+    return {
+        "components": table([c for c in cmds if c["kind"] == "component"]),
+        "apps": table([c for c in cmds if c["kind"] == "app"], with_kind=True),
+        "all": table(cmds, with_kind=True),
+        "never-read": "| Path | What's in it |\n|---|---|\n" + "".join(
+            f"| `{cell(n['path'])}` | {cell(n['why'])} |\n" for n in m["never_read"]),
+        "cards": "| Command | Calls | Card |\n|---|---|---|\n" + "".join(
+            f"| `{c['name']}` | {cell(', '.join(r.get('when') or ['every other' if len(c['cards']) > 1 else 'every call']))} | {cell(card_cell(r))} |\n"
+            for c in cmds for r in c.get("cards", [])),
+        "mcp": "| Server | Tool | Tier · touches |\n|---|---|---|\n" + "".join(
+            f"| {srv} | `{t}` | {cell(tier_cell(e))} |\n" for srv, s in m["mcp"].items() for t, e in s["tools"].items()),
+    }
+
+
+def render_docs(m, problems):
+    """{doc: new text} for docs whose marked blocks would change."""
+    b, changed = blocks(m), {}
+    for doc in DOCS:
+        p = os.path.join(REPO, doc)
+        if not os.path.isfile(p):
+            continue
+        text = open(p, encoding="utf-8").read()
+
+        def sub(mt):
+            if mt.group(2) not in b:
+                problems.append(f"{doc}: unknown block <!-- ui-map:{mt.group(2)} --> (one of {', '.join(b)})")
+                return mt.group(0)
+            return mt.group(1) + b[mt.group(2)] + mt.group(4)
+        new = MARK.sub(sub, text)
+        if new != text:
+            changed[doc] = new
+    return changed
+
+
+# ---- commands ----
+
+def dump(m):
+    return json.dumps(m, indent=2, ensure_ascii=False) + "\n"
+
+
+def cmd_build():
+    problems = []
+    m = build_map(problems)
+    mcp_check(m["mcp"], problems)
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w") as f:
+        f.write(dump(m))
+    st, missing = settings_missing(m["never_read"], problems)
+    if missing:
+        st.setdefault("permissions", {}).setdefault("deny", []).extend(missing)
+        with open(os.path.join(REPO, SETTINGS), "w") as f:
+            f.write(json.dumps(st, indent=2, ensure_ascii=False) + "\n")
+        print(f"  added {len(missing)} deny rule(s) to {SETTINGS}")
+    docs = render_docs(m, problems)
+    for doc, text in docs.items():
+        with open(os.path.join(REPO, doc), "w", encoding="utf-8") as f:
+            f.write(text)
+    print(f"ui-map: {len(m['commands'])} commands, {len(m['apps'])} app map(s) -> {OUT}")
+    for doc in docs:
+        print(f"  updated {doc}")
+    for p in problems:
+        print(f"  ✗ {p}")
+    return len(problems)
+
+
+def cmd_merge():
+    """Rewrite only ~/.config/ui/build/map.json (after a switch installed new app maps); docs and settings untouched."""
+    m = build_map([])
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT + ".tmp", "w") as f:
+        f.write(dump(m))
+    os.replace(OUT + ".tmp", OUT)
+    print(f"ui-map: merged {len(m['apps'])} app map(s) -> {OUT}")
+    return 0
+
+
+def cmd_check():
+    problems = []
+    m = build_map(problems)
+    mcp_check(m["mcp"], problems)
+    for doc in render_docs(m, problems):
+        problems.append(f"{doc}: tables out of date (run ui-map)")
+    _, missing = settings_missing(m["never_read"], problems)
+    for r in missing:
+        problems.append(f"{SETTINGS}: no deny rule {r} for a never-read path (run ui-map)")
+    try:
+        if open(OUT).read() != dump(m):
+            problems.append(f"{OUT}: out of date (run ui-map)")
+    except OSError:
+        problems.append(f"{OUT}: missing (run ui-map)")
+    for p in problems:
+        print(p)
+    if not problems:
+        print(f"ui-map: {len(m['commands'])} commands, {sum(len(s['tools']) for s in m['mcp'].values())} MCP tools, all current")
+    return min(len(problems), 125)
+
+
+def arg(args, flag):
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 < len(args):
+            v = args[i + 1]
+            del args[i:i + 2]
+            return v
+        sys.exit(f"ui-map: {flag} needs a value")
+    return None
+
+
+def cmd_ls(args):
+    want_json = "--json" in args
+    tier, kind = arg(args, "--tier"), arg(args, "--kind")
+    cmds = [c for c in build_map([])["commands"]
+            if (not tier or c["tier"] == tier or tier in c["tiers"]) and (not kind or c["kind"] == kind)]
+    if want_json:
+        print(json.dumps(cmds, indent=2, ensure_ascii=False))
+        return 0
+    w = max((len(c["name"]) for c in cmds), default=4)
+    for c in cmds:
+        print(f"{c['name']:<{w}}  {(c['tier'] or '?'):<5}  {c['summary']}")
+    return 0
+
+
+def cmd_show(args):
+    names = [a for a in args if not a.startswith("--")]
+    if not names:
+        sys.exit("usage: ui-map show NAME [--json]")
+    c = next((c for c in build_map([])["commands"] if c["name"] == names[0]), None)
+    if not c:
+        sys.exit(f"ui-map: no command {names[0]!r} (ui-map ls)")
+    if "--json" in args:
+        print(json.dumps(c, indent=2, ensure_ascii=False))
+        return 0
+    print(f"{c['name']} — {c['summary']}")
+    print(f"  tier: {tier_cell(c)}")
+    for k, label in (("run_by", "run by"), ("see", "see")):
+        if c[k]:
+            print(f"  {label}: {c[k]}")
+    for u in c.get("undo", []):
+        print(f"  undo{' ' + ', '.join(u['when']) if u['when'] else ''}: {u['run']}")
+    for k in ("before", "after"):
+        if c.get(k):
+            print(f"  {k}: {c[k]}")
+    print(f"  run as: {c['live']}   source: ~/system/{c['path']}")
+    if c["help"]:
+        print()
+        print("\n".join("  " + h for h in c["help"]))
+    return 0
+
+
+def main(args):
+    if not args:
+        return cmd_build()
+    if args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args[0] == "--check":
+        return cmd_check()
+    if args[0] == "--merge":
+        return cmd_merge()
+    if args[0] == "ls":
+        return cmd_ls(args[1:])
+    if args[0] == "show":
+        return cmd_show(args[1:])
+    sys.exit(f"ui-map: unknown {args[0]!r} (ui-map --help)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

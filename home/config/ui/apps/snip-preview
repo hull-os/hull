@@ -1,0 +1,152 @@
+#!/usr/bin/env ui-gtk-python
+"""snip-preview IMG X Y W H — the snip card: the captured image with its buttons attached below.
+
+Shown where the region was (same size, so it looks like the selection lifting off the screen); a big
+region is scaled down and centred. Prints the choice and exits 0: copy | save | both. Esc, Cancel or a
+click outside (hyprsnip's `dismiss` closes the "snip" layer) = exit 1.
+Keys: Enter = Copy, Ctrl+S = Save, Ctrl+Shift+S = Save and copy, Esc = Cancel.
+Runtime: ui-gtk-python (GTK 4 + gtk4-layer-shell, configuration.nix). Look: ~/.config/ui/build/snip.css.
+
+tier: show
+run-by: snip
+see: docs/ui-library.md → Apps built from components
+"""
+import os
+import sys
+import warnings
+
+import gi
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # Gdk.cairo_set_source_pixbuf: still the simple way
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+BAR_H = 40        # button row height (px, logical)
+MIN_W = 380       # card is at least this wide so the buttons fit
+MAX_FRACTION = 0.8
+
+img = sys.argv[1]
+x, y, w, h = (int(a) for a in sys.argv[2:6])
+result = {"code": 1}
+
+
+def monitor_at(display, px, py):
+    mons = display.get_monitors()
+    for i in range(mons.get_n_items()):
+        m = mons.get_item(i)
+        g = m.get_geometry()
+        if g.x <= px < g.x + g.width and g.y <= py < g.y + g.height:
+            return m
+    return mons.get_item(0)
+
+
+def on_activate(app):
+    display = Gdk.Display.get_default()
+    css = Gtk.CssProvider()
+    css.load_from_path(os.path.expanduser("~/.config/ui/build/snip.css"))
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+    mon = monitor_at(display, x, y)
+    g = mon.get_geometry()
+    s = min(1.0, MAX_FRACTION * g.width / w, (MAX_FRACTION * g.height - BAR_H) / h)
+    dw, dh = max(1, round(w * s)), max(1, round(h * s))
+    cw = max(dw, MIN_W)
+    if s == 1.0:   # over the selection itself, kept on screen
+        left = min(max(0, x - g.x), g.width - cw)
+        top = min(max(0, y - g.y), g.height - dh - BAR_H)
+    else:          # scaled down: centred
+        left, top = (g.width - cw) // 2, (g.height - dh - BAR_H) // 2
+
+    win = Gtk.Window(application=app, title="Snip")
+    LayerShell.init_for_window(win)
+    LayerShell.set_namespace(win, "snip")
+    LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+    LayerShell.set_monitor(win, mon)
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+    LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
+    LayerShell.set_anchor(win, LayerShell.Edge.LEFT, True)
+    LayerShell.set_margin(win, LayerShell.Edge.TOP, top)
+    LayerShell.set_margin(win, LayerShell.Edge.LEFT, left)
+
+    def done(code):
+        result["code"] = code
+        app.quit()
+
+    def choose(action):
+        print(action, flush=True)
+        done(0)
+
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    card.add_css_class("card")
+    # drawn at exactly dw×dh logical px (the capture has physical pixels: on a scaled screen a
+    # Gtk.Picture would show it at 2×); cairo's device scale keeps it sharp
+    pix = GdkPixbuf.Pixbuf.new_from_file(img)
+    pic = Gtk.DrawingArea()
+    pic.set_content_width(dw)
+    pic.set_content_height(dh)
+    pic.set_halign(Gtk.Align.START)
+
+    def draw(_area, cr, aw, ah):
+        cr.scale(aw / pix.get_width(), ah / pix.get_height())
+        Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
+        cr.paint()
+
+    pic.set_draw_func(draw)
+    card.append(pic)
+
+    bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+    bar.add_css_class("bar")
+    bar.set_size_request(cw, BAR_H)
+    for label, action, primary in (("Copy", "copy", True), ("Save", "save", False), ("Save and copy", "both", False)):
+        b = Gtk.Button(label=label)
+        if primary:
+            b.add_css_class("primary")
+        b.connect("clicked", lambda _b, a=action: choose(a))
+        bar.append(b)
+    size = Gtk.Label(label=f"{w}×{h}")
+    size.add_css_class("size")
+    size.set_hexpand(True)
+    size.set_halign(Gtk.Align.END)
+    bar.append(size)
+    cancel = Gtk.Button(label="Cancel")
+    cancel.connect("clicked", lambda _b: done(1))
+    bar.append(cancel)
+    card.append(bar)
+    win.set_child(card)
+
+    keys = Gtk.EventControllerKey()
+
+    def on_key(_c, keyval, _code, state):
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval == Gdk.KEY_Escape:
+            done(1)
+        elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            choose("copy")
+        elif ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            choose("both" if shift else "save")
+        else:
+            return False
+        return True
+
+    keys.connect("key-pressed", on_key)
+    win.add_controller(keys)
+    win.present()
+
+
+app = Gtk.Application(application_id="local.snip.preview", flags=Gio.ApplicationFlags.NON_UNIQUE)
+app.connect("activate", on_activate)
+# SIGTERM = a click outside (hyprsnip closes the "snip" layer)
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, lambda: (app.quit(), False)[1])
+except (ValueError, ImportError):
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, lambda: (app.quit(), False)[1])
+app.run([])
+sys.exit(result["code"])

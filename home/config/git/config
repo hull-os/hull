@@ -1,0 +1,9 @@
+# Global git config (→ ~/.config/git/config, in ~/system)
+[init]
+	defaultBranch = main
+[pull]
+	rebase = false
+# Repos on the "SSD" NTFS drive were checked out on Windows (CRLF line endings).
+# Treat them the way Windows git does, so they don't show every file as modified.
+[includeIf "gitdir:~/GitHub/"]
+	path = ~/.config/git/ssd-windows-repos

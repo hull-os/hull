@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# hypr-nest — run a nested Hyprland (a window inside the desktop) for testing, without it taking over the session.
+#   hypr-nest CONFIG.lua [Hyprland args…]        foreground; Ctrl+C or closing the window ends it
+#   hypr-nest CONFIG.lua &                       then: hyprctl -i <instance> …  (the instance is printed on stderr)
+# A plain `Hyprland -c …` started from inside the desktop writes its own WAYLAND_DISPLAY, DISPLAY and
+# HYPRLAND_INSTANCE_SIGNATURE into systemd's and D-Bus's session environment (Executor.cpp does it whenever Aquamarine
+# has a session, ignoring HYPRLAND_NO_SD_VARS). Every user service started after that (portals, the bar/menus/mako
+# restarted by sysbuild) went to the test instance and died with it (2026-12-22: an upgrade rolled back on it).
+# This runs Hyprland with the HYPRLAND_NO_SD_* switches, with stand-ins for `systemctl` (environment changes
+# ignored, everything else passed on) and `dbus-update-activation-environment` (a no-op) first on its PATH, puts the
+# session's values back if anything changed them anyway, and removes the instance's folder when it exits.
+# tier: do
+# see: docs/hyprtabs.md → Build → test → install loop
+set -euo pipefail
+
+[ $# -ge 1 ] || { sed -n '2,4p' "$0" | sed 's/^# //' >&2; exit 2; }
+config=$1; shift
+[ -f "$config" ] || { echo "hypr-nest: no such config: $config" >&2; exit 2; }
+
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+real_systemctl=$(command -v systemctl)
+shim=$(mktemp -d "${TMPDIR:-/tmp}/hypr-nest.XXXXXX")
+
+cat > "$shim/systemctl" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  case "\$a" in import-environment|set-environment|unset-environment) exit 0 ;; esac
+done
+exec "$real_systemctl" "\$@"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$shim/dbus-update-activation-environment"
+chmod +x "$shim/systemctl" "$shim/dbus-update-activation-environment"
+
+VARS="WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE"
+session_env() { "$real_systemctl" --user show-environment | grep -E "^(${VARS// /|})=" | sort || true; }
+before=$(session_env)
+
+restore() {  # put the session's values back if the nested instance changed them anyway
+  [ "$(session_env)" = "$before" ] && return 0
+  mapfile -t kv <<< "$before"
+  "$real_systemctl" --user set-environment "${kv[@]}"
+  command -v dbus-update-activation-environment >/dev/null && dbus-update-activation-environment "${kv[@]}" || true
+  echo "hypr-nest: the session environment had changed; put back" >&2
+}
+
+existing=$(ls "$run/hypr" 2>/dev/null || true)
+HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_TARGET=1 PATH="$shim:$PATH" \
+  Hyprland -c "$config" "$@" &
+pid=$!
+instance=""
+
+cleanup() {
+  # `Hyprland` may be a launcher whose child is the compositor: take its children first (once the launcher is gone
+  # they are re-parented and can't be found by parent any more)
+  local kids; kids=$(pgrep -P "$pid" 2>/dev/null || true)
+  kill "$pid" $kids 2>/dev/null || true
+  for _ in $(seq 30); do kill -0 "$pid" $kids 2>/dev/null || break; sleep 0.1; done
+  kill -9 "$pid" $kids 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  restore
+  [ -n "$instance" ] && rm -rf "${run:?}/hypr/$instance"
+  rm -rf "$shim"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+for _ in $(seq 50); do  # its instance folder appears within a few seconds
+  instance=$(comm -13 <(echo "$existing") <(ls "$run/hypr" 2>/dev/null) | tail -1)
+  [ -n "$instance" ] && break
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.2
+done
+[ -n "$instance" ] && echo "hypr-nest: instance $instance" >&2 || echo "hypr-nest: no instance folder appeared" >&2
+sleep 2; restore
+wait "$pid" || true

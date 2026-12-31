@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# web-search — search the web with a model that has web access: an answer and the pages it came from.
+#   web-search QUESTION… [--json]
+# The agent service asks Gemini with Google Search grounding, then Groq's compound models (built-in web search), and
+# returns the first answer that comes with sources (their real links). The question leaves this machine; the API keys
+# stay in the agent service (this command only asks it, over its socket). Counted in Settings → Usage like the
+# agent's other cloud requests. To read a page it found, open it in the agentic browser (browser_open, browser_fields).
+# tier: read
+# touches: network
+# see: docs/local-agent.md → Web search
+# card: sources
+exec agent search "$@"

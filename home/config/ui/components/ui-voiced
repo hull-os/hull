@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""ui-voiced — the voice service: talk to an app and hear it answer (push-to-talk in, sentence-by-sentence speech out).
+  ui-voiced serve             run the service (the ui-voiced user service does; socket $XDG_RUNTIME_DIR/voice.sock)
+  ui-voiced status            listening / transcribing / speaking, as JSON
+  ui-voiced say TEXT…         speak TEXT through the service (queued after what it's saying)
+  ui-voiced stop              stop speaking now and drop what's queued
+Keeps Kokoro loaded (speech in ~0.3x real time on the CPU) and runs whisper.cpp's own server (tiny.en, with the word
+list in ~/.config/ui/voice-words) on the GPU (Vulkan; on the CPU when the GPU is full),
+loaded while you talk and unloaded 5 s after it has transcribed (its ~220 MB of video memory goes back to the local
+model). Socket protocol (JSON lines, one request a connection): listen_start {"auto"?, "over"?}, listen_stop → {"text"},
+listen_cancel, say {"text","turn"}, stop, status, watch (a state line now and on every change, until the client hangs
+up). listen_start with "auto" ends by itself 1.2 s after you stop talking (10 s if you never start): state "ended",
+then listen_stop collects the words. "over" listens while a reply is spoken without stopping it, and stops it once you
+have talked for 0.5 s (barge-in). A say with a new turn drops the previous turn's queue; listen_start stops speech
+(talking interrupts it).
+tier: apply
+tier read: status
+tier show: say, stop
+touches: mic
+run-by: the ui-voiced user service (the Assistant's Conversation mode talks to it)
+see: docs/ui-library.md → Voice
+"""
+import asyncio
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import tempfile
+import time
+import urllib.request
+import uuid
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".local/share/ui-voice")
+VENV_PY = os.path.join(DATA, "venv/bin/python3")
+SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "voice.sock")
+# tiny.en (~220 MB on the GPU with its buffers) fits beside the local model; large-v3-turbo (~0.8 GB) didn't
+# (2026-12-23: qwen3:8b + the desktop's apps leave ~0.2-1.4 GB). The word list makes up for most of the accuracy.
+WHISPER_MODEL = os.environ.get("UI_VOICE_WHISPER_MODEL", os.path.join(DATA, "models/ggml-tiny.en.bin"))
+WORDS = os.path.join(HOME, ".config/ui/voice-words")
+
+
+def vocabulary() -> str:
+    """The word list (voice-words) as whisper's prompt: names and jargon it should expect."""
+    try:
+        with open(WORDS) as f:
+            words = " ".join(l.split("#")[0].strip() for l in f if l.split("#")[0].strip())
+    except OSError:
+        return ""
+    return f"Vocabulary: {words}." if words else ""
+WHISPER_PORT = int(os.environ.get("UI_VOICE_WHISPER_PORT", "8781"))
+WHISPER_IDLE = 5  # s after the last transcription; it reloads in ~0.7 s, while you talk
+VOICE = os.environ.get("UI_VOICE", "af_heart")
+SPEED = float(os.environ.get("UI_VOICE_SPEED", "1.05"))
+MAX_LISTEN = 120
+# "auto" listening (a click on the mic) ends by itself: after END_SILENCE s of quiet once speech was heard, or after
+# NO_SPEECH s with none. LOUD is has_speech's line (RMS per 100 ms window).
+END_SILENCE = 1.2
+NO_SPEECH = 10
+LOUD = 0.03
+BARGE_IN = 0.5  # s of speech that stops a reply being spoken (listening with "over"); short sounds don't
+
+
+# ---- the client side (status / say / stop): plain python, no models ----
+
+def request(req: dict) -> dict:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        sys.exit(f"ui-voiced isn't running ({e}): systemctl --user start ui-voiced")
+    s.sendall((json.dumps(req) + "\n").encode())
+    line = s.makefile().readline()
+    return json.loads(line) if line else {"error": "no answer"}
+
+
+def client(argv: list[str]) -> None:
+    cmd = argv[0] if argv else "status"
+    if cmd == "status":
+        print(json.dumps(request({"op": "status"})))
+    elif cmd == "stop":
+        request({"op": "stop"})
+    elif cmd == "say":
+        text = " ".join(argv[1:]).strip() or sys.stdin.read().strip()
+        if not text:
+            sys.exit("nothing to say")
+        request({"op": "say", "text": text, "turn": "cli"})
+    else:
+        sys.exit(__doc__)
+
+
+# ---- the service ----
+
+def clean_transcript(text: str) -> str:
+    """whisper's text without its non-speech markers ([BLANK_AUDIO], (music), *coughs*)."""
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def source_name() -> str:
+    """The default microphone's name, as Settings → Sound shows it."""
+    import subprocess
+    try:
+        out = subprocess.run(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"], capture_output=True, text=True, timeout=2).stdout
+        m = re.search(r'node\.description = "([^"]+)"', out)
+        return m.group(1) if m else "the default input"
+    except Exception:
+        return "the default input"
+
+
+def has_speech(wav: str) -> bool:
+    """Whether a recording has anything louder than the room: at least 0.3 s of 100 ms windows above a quiet level.
+    whisper hears "Thank you." in silence (measured 2026-12-23: a silent room peaks at ~0.02 RMS per window, the owner's
+    speech is well above). The levels go to the log, to tune the line."""
+    import numpy as np
+    import soundfile as sf
+    a, rate = sf.read(wav, dtype="float32")
+    if not len(a):
+        return False
+    w = max(1, int(rate * 0.1))
+    rms = [float(np.sqrt(np.mean(a[i:i + w] ** 2))) for i in range(0, max(1, len(a) - w + 1), w)]
+    loud = sum(r > LOUD for r in rms)
+    print(f"ui-voiced: heard {len(rms) / 10:.1f} s, loudest {max(rms, default=0):.3f} RMS, {loud} loud windows",
+          file=sys.stderr, flush=True)
+    return loud >= 3
+
+
+class Whisper:
+    """whisper-server on 127.0.0.1, the model loaded on the GPU while in use."""
+
+    def __init__(self) -> None:
+        self.proc: asyncio.subprocess.Process | None = None
+        self.used = time.monotonic()
+        self.ready: asyncio.Task | None = None
+        self.device = ""
+        self.log = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "ui-voiced-whisper.log")
+
+    def warm(self) -> None:
+        self.used = time.monotonic()
+        if self.ready is None or (self.proc and self.proc.returncode is not None):
+            self.ready = asyncio.ensure_future(self._start())
+            self.ready.add_done_callback(
+                lambda t: t.cancelled() or not t.exception() or print(f"ui-voiced: whisper-server: {t.exception()}", file=sys.stderr, flush=True))
+
+    async def _start(self) -> None:
+        # on the GPU when it has room; when it hasn't (the local model filled it), the same model on the CPU
+        try:
+            await self._launch([])
+            with open(self.log) as f:  # no GPU at all: whisper itself falls back to the CPU
+                self.device = "gpu" if "using Vulkan" in f.read() else "cpu"
+        except RuntimeError as e:
+            print(f"ui-voiced: whisper on the GPU failed ({e}); on the CPU instead", file=sys.stderr, flush=True)
+            await self._launch(["-ng"])
+            self.device = "cpu"
+
+    async def _launch(self, extra: list[str]) -> None:
+        prompt = vocabulary()
+        self.proc = await asyncio.create_subprocess_exec(
+            "whisper-server", "-m", WHISPER_MODEL, "--host", "127.0.0.1", "--port", str(WHISPER_PORT), "-nt", "-l", "en",
+            "-t", str(min(8, os.cpu_count() or 4)), *(["--prompt", prompt] if prompt else []), *extra,
+            stdout=asyncio.subprocess.DEVNULL, stderr=open(self.log, "w"))
+        for _ in range(300):  # up to 30 s (the first run after an update compiles the GPU shaders)
+            if self.proc.returncode is not None:
+                with open(self.log) as f:
+                    lines = [l.strip() for l in f if l.strip()]
+                why = next((l for l in lines if "OutOfDeviceMemory" in l), lines[-1] if lines else "no output")
+                raise RuntimeError(f"whisper-server exited while starting: {why} (log: {self.log})")
+            try:
+                await asyncio.to_thread(urllib.request.urlopen, f"http://127.0.0.1:{WHISPER_PORT}/", timeout=0.5)
+                return
+            except Exception:
+                await asyncio.sleep(0.1)
+        raise RuntimeError("whisper-server didn't start in 30 s")
+
+    async def transcribe(self, wav: str) -> str:
+        self.warm()
+        try:
+            await self.ready
+        except Exception:
+            self.ready = None
+            raise
+        self.used = time.monotonic()
+        boundary = uuid.uuid4().hex
+        with open(wav, "rb") as f:
+            audio = f.read()
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                f"Content-Type: audio/wav\r\n\r\n").encode() + audio + (
+                f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\njson\r\n'
+                f"--{boundary}--\r\n").encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{WHISPER_PORT}/inference", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        resp = await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=60).read())
+        self.used = time.monotonic()
+        return clean_transcript(json.loads(resp).get("text", ""))
+
+    async def reaper(self, listening) -> None:
+        while True:
+            await asyncio.sleep(1)
+            if listening():
+                self.used = time.monotonic()
+            elif self.proc and self.proc.returncode is None and time.monotonic() - self.used > WHISPER_IDLE:
+                self.proc.terminate()
+                await self.proc.wait()
+                self.proc, self.ready = None, None
+
+
+class Voice:
+    def __init__(self) -> None:
+        from kokoro_onnx import Kokoro  # in the ui-voice venv (serve re-runs itself there)
+        m = os.path.join(DATA, "models")
+        self.kokoro = Kokoro(f"{m}/kokoro-v1.0.onnx", f"{m}/voices-v1.0.bin")
+        self.whisper = Whisper()
+        self.tmp = tempfile.mkdtemp(prefix="ui-voiced-")
+        self.rec: asyncio.subprocess.Process | None = None
+        self.rec_started = 0.0
+        self.ended: float | None = None  # a recording that ended by itself (seconds), waiting for listen_stop
+        self.rec_path = os.path.join(self.tmp, "listen.wav")
+        self.transcribing = False
+        self.gen = 0          # bumped by stop: anything queued under an older one is dropped
+        self.turn = ""        # the turn whose sentences are being spoken
+        self.hushed = ""      # a turn you talked over (barge-in): its later sentences are dropped
+        self.pending = 0      # sentences queued or playing
+        self.synth_q: asyncio.Queue = asyncio.Queue()
+        self.play_q: asyncio.Queue = asyncio.Queue()
+        self.player: asyncio.subprocess.Process | None = None
+        self.watchers: set[asyncio.Queue] = set()
+        self.n = 0
+
+    # state
+
+    def state(self) -> dict:
+        return {"listening": self.rec is not None, "ended": self.ended is not None, "transcribing": self.transcribing,
+                "speaking": self.pending > 0, "turn": self.turn}
+
+    def changed(self) -> None:
+        s = self.state()
+        for q in self.watchers:
+            q.put_nowait(s)
+
+    # speech out
+
+    def say(self, text: str, turn: str) -> None:
+        text = text.strip()
+        if not text or (turn and turn == self.hushed):
+            return
+        if turn != self.turn:
+            self.stop()
+            self.turn = turn
+        self.pending += 1
+        self.synth_q.put_nowait((self.gen, text))
+        self.changed()
+
+    def stop(self) -> None:
+        self.gen += 1
+        self.pending = 0
+        for q in (self.synth_q, self.play_q):
+            while not q.empty():
+                q.get_nowait()
+        if self.player and self.player.returncode is None:
+            self.player.kill()
+        self.changed()
+
+    def _done_one(self, gen: int) -> None:
+        if gen == self.gen and self.pending > 0:
+            self.pending -= 1
+            self.changed()
+
+    async def synth_loop(self) -> None:
+        import soundfile as sf
+        while True:
+            gen, text = await self.synth_q.get()
+            if gen != self.gen:
+                continue
+            try:
+                audio, rate = await asyncio.to_thread(self.kokoro.create, text, voice=VOICE, speed=SPEED, lang="en-us")
+            except Exception as e:
+                print(f"ui-voiced: couldn't speak {text[:40]!r}: {e}", file=sys.stderr)
+                self._done_one(gen)
+                continue
+            if gen != self.gen:
+                continue
+            self.n += 1
+            path = os.path.join(self.tmp, f"say-{self.n % 16}.wav")
+            sf.write(path, audio, rate)
+            self.play_q.put_nowait((gen, path))
+
+    async def play_loop(self) -> None:
+        while True:
+            gen, path = await self.play_q.get()
+            if gen != self.gen:
+                continue
+            self.player = await asyncio.create_subprocess_exec("pw-play", path, stdout=asyncio.subprocess.DEVNULL,
+                                                               stderr=asyncio.subprocess.DEVNULL)
+            await self.player.wait()
+            self.player = None
+            self._done_one(gen)
+
+    # speech in
+
+    async def listen_start(self, auto: bool = False, over: bool = False) -> dict:
+        """Start recording. `auto`: end by itself when the speaker stops (state "ended"; listen_stop then collects
+        it). Without it (push to talk: hold Ctrl+Space) it runs until listen_stop. Either way a recording that dies
+        (the audio service restarted, the mic went away) ends instead of "listening" forever.
+        `over`: listen while a reply is being spoken (voice mode), without stopping it; once you have clearly started
+        talking (BARGE_IN s of speech), the reply stops: you're interrupting it."""
+        if not over:
+            self.stop()  # talking interrupts the reply
+        if self.rec:
+            return {"ok": True, "already": True}
+        self.ended = None
+        self.whisper.warm()  # loads while you talk
+        try:
+            os.unlink(self.rec_path)
+        except FileNotFoundError:
+            pass
+        self.rec = await asyncio.create_subprocess_exec(
+            "pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", self.rec_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        self.rec_started = time.monotonic()
+        rec = self.rec
+        asyncio.get_running_loop().call_later(MAX_LISTEN, lambda: rec.returncode is None and rec.send_signal(signal.SIGINT))
+        asyncio.ensure_future(self._follow(rec, auto, over))
+        self.changed()
+        return {"ok": True}
+
+    async def _follow(self, rec: asyncio.subprocess.Process, auto: bool, over: bool = False) -> None:
+        """Watch a recording while it runs: in auto mode, end it when the speaker stops; in any mode, notice it died."""
+        import numpy as np
+        pos, buf, heard, quiet, start = 44, b"", 0, 0.0, time.monotonic()
+        while self.rec is rec and rec.returncode is None:
+            await asyncio.sleep(0.1)
+            if not auto:
+                continue
+            try:
+                with open(self.rec_path, "rb") as f:
+                    f.seek(pos)
+                    new = f.read()
+            except OSError:
+                continue
+            pos += len(new)
+            buf += new
+            w = 3200  # 100 ms of 16 kHz s16
+            while len(buf) >= w:
+                a = np.frombuffer(buf[:w], dtype="<i2").astype(np.float32) / 32768
+                buf = buf[w:]
+                if float(np.sqrt(np.mean(a * a))) > LOUD:
+                    heard, quiet = heard + 1, 0.0
+                    if over and heard == round(BARGE_IN * 10) and self.pending:
+                        self.hushed = self.turn  # the rest of this reply, still streaming in, isn't spoken either
+                        self.stop()  # you're talking over the reply: it stops
+                else:
+                    quiet += 0.1
+            if (heard >= 3 and quiet >= END_SILENCE) or (heard < 3 and time.monotonic() - start > NO_SPEECH):
+                break
+        if self.rec is not rec:
+            return  # listen_stop / listen_cancel took it
+        self.ended = await self._end_recording()
+        self.changed()
+
+    async def _end_recording(self) -> float:
+        rec, self.rec = self.rec, None
+        if not rec:
+            return 0.0
+        if rec.returncode is None:
+            rec.send_signal(signal.SIGINT)  # pw-record finishes the WAV header on SIGINT
+            try:
+                await asyncio.wait_for(rec.wait(), 2)
+            except asyncio.TimeoutError:
+                rec.kill()
+        return time.monotonic() - self.rec_started
+
+    async def listen_stop(self) -> dict:
+        if self.rec:
+            seconds = await self._end_recording()
+        elif self.ended is not None:
+            seconds = self.ended  # it ended by itself: collect it
+        else:
+            return {"error": "not listening"}
+        self.ended = None
+        if seconds >= 0.4 and os.path.exists(self.rec_path) and os.path.getsize(self.rec_path) <= 44:
+            self.changed()  # a WAV header and no sound: the input sends nothing (a Bluetooth mic that never opened)
+            return {"error": f"No sound came from the microphone ({source_name()}). Pick another input in Settings → Sound."}
+        if seconds < 0.4 or not os.path.exists(self.rec_path) or not await asyncio.to_thread(has_speech, self.rec_path):
+            self.changed()
+            return {"text": "", "seconds": round(seconds, 2)}
+        self.transcribing = True
+        self.changed()
+        t = time.monotonic()
+        try:
+            text = await self.whisper.transcribe(self.rec_path)
+        except Exception as e:
+            return {"error": f"couldn't transcribe: {e}"}
+        finally:
+            self.transcribing = False
+            self.changed()
+        return {"text": text, "seconds": round(seconds, 2), "took": round(time.monotonic() - t, 2), "on": self.whisper.device}
+
+    async def listen_cancel(self) -> dict:
+        await self._end_recording()
+        self.ended = None
+        self.changed()
+        return {"ok": True}
+
+    # the socket
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def send(obj: dict) -> None:
+            writer.write((json.dumps(obj) + "\n").encode())
+            await writer.drain()
+
+        try:
+            line = await reader.readline()
+            req = json.loads(line or b"{}")
+            op = req.get("op")
+            if op == "watch":
+                q: asyncio.Queue = asyncio.Queue()
+                self.watchers.add(q)
+                try:
+                    await send(self.state())
+                    gone = asyncio.ensure_future(reader.read())
+                    while True:
+                        get = asyncio.ensure_future(q.get())
+                        done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
+                        if gone in done:
+                            get.cancel()
+                            return
+                        await send(get.result())
+                finally:
+                    self.watchers.discard(q)
+            elif op == "say":
+                self.say(str(req.get("text", "")), str(req.get("turn", "")))
+                await send({"ok": True})
+            elif op == "stop":
+                self.stop()
+                await send({"ok": True})
+            elif op == "status":
+                await send(self.state())
+            elif op == "listen_start":
+                await send(await self.listen_start(bool(req.get("auto")), bool(req.get("over"))))
+            elif op == "listen_stop":
+                await send(await self.listen_stop())
+            elif op == "listen_cancel":
+                await send(await self.listen_cancel())
+            else:
+                await send({"error": f"unknown op {op!r}"})
+        except (ConnectionError, json.JSONDecodeError) as e:
+            try:
+                await send({"error": str(e)})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+async def serve() -> None:
+    v = Voice()
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    server = await asyncio.start_unix_server(v.handle, path=SOCK)
+    os.chmod(SOCK, 0o600)
+    tasks = [asyncio.ensure_future(t) for t in (v.synth_loop(), v.play_loop(), v.whisper.reaper(lambda: v.rec is not None or v.transcribing))]
+    print(f"ui-voiced: listening on {SOCK}", file=sys.stderr)
+    async with server:
+        try:
+            await server.serve_forever()
+        finally:
+            for t in tasks:
+                t.cancel()
+            if v.whisper.proc and v.whisper.proc.returncode is None:
+                v.whisper.proc.terminate()
+
+
+def main() -> None:
+    if sys.argv[1:2] == ["serve"]:
+        try:
+            import kokoro_onnx  # noqa: F401
+        except ImportError:
+            if os.path.realpath(sys.executable) != os.path.realpath(VENV_PY) and os.path.exists(VENV_PY):
+                os.execv(VENV_PY, [VENV_PY, os.path.abspath(__file__), *sys.argv[1:]])
+            sys.exit(f"kokoro_onnx isn't installed: see docs/ui-library.md → Voice data ({VENV_PY})")
+        asyncio.run(serve())
+    else:
+        client(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()

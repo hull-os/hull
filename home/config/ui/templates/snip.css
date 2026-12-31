@@ -1,0 +1,14 @@
+/* snip preview (ui/apps/snip-preview): the captured image in a card, buttons attached under it */
+window { background: transparent; }
+.card { background: $color_surface; border: 1px solid $color_border; }
+.bar { background: $color_surface; border-top: 1px solid $color_border; padding: 4px; }
+.bar button {
+  font-family: "$font_ui"; font-size: ${font_size_menu}px;
+  color: $color_text_muted; background: transparent; background-image: none;
+  border: none; border-radius: ${layout_control_radius}px; box-shadow: none;
+  padding: 4px 12px; min-height: 0;
+}
+.bar button:hover { background: $color_hover; color: $color_text; }
+.bar button:active { background: $color_pressed; }
+.bar button.primary { color: $color_text; }
+.bar .size { font-family: "$font_ui"; font-size: ${font_size_menu}px; color: $color_text_dim; padding: 0 8px; }

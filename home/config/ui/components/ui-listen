@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# ui-listen — record from the microphone and print the transcription (offline, whisper.cpp).
+#   ui-listen                 toggle: first call starts recording, second call stops + transcribes
+#   ui-listen --seconds N     record N seconds, then transcribe
+#   ui-listen --file WAV      just transcribe a file (16 kHz mono WAV)
+# Prints the text on stdout. Max recording 120 s.
+# whisper tiny.en with the word list (~/.config/ui/voice-words): it fits on the GPU beside the local model; when the GPU
+# is full anyway, the same model on the CPU (docs/ui-library.md → Voice).
+# tier: read
+# touches: mic
+# see: docs/ui-library.md → Components
+# card: quote
+V="$HOME/.local/share/ui-voice"; MODEL="${UI_VOICE_WHISPER_MODEL:-$V/models/ggml-tiny.en.bin}"
+WAV="$V/listen.wav"; PID="$V/listen.pid"; WORDS="$HOME/.config/ui/voice-words"
+words() { [ -f "$WORDS" ] && sed 's/#.*//' "$WORDS" | tr -s ' \n' ' ' | sed 's/^ //;s/ $//'; }
+whisper() { local w; w=$(words); whisper-cli -m "$MODEL" -f "$1" -nt -np -t 8 ${w:+--prompt "Vocabulary: $w."} "${@:2}" 2>/dev/null; }
+transcribe() { { whisper "$1" || whisper "$1" -ng; } | tr -s ' \n' ' ' | sed 's/^ //;s/ $//'; echo; }
+record() { rm -f "$WAV"; pw-record --rate 16000 --channels 1 --format s16 "$WAV" & echo $! > "$PID"; }
+case "$1" in
+    --file) transcribe "$2"; exit ;;
+    --seconds) record; sleep "${2:-5}"; kill "$(cat "$PID")"; rm -f "$PID"; sleep 0.2; transcribe "$WAV"; exit ;;
+esac
+if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+    kill "$(cat "$PID")"; rm -f "$PID"; sleep 0.2; transcribe "$WAV"
+else
+    record; ( sleep 120; [ -f "$PID" ] && kill "$(cat "$PID")" 2>/dev/null ) & disown
+    echo "listening" >&2
+fi

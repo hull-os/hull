@@ -1,0 +1,456 @@
+{
+ "$comment": "Sample requests and the tools that answer them: `agent pick-test` (and test_agent.py) checks each request offers one of them among the tools picked for the model, from the catalogue alone.",
+ "cases": [
+  [
+   "how much space is left on my backup drive?",
+   [
+    "sys-disks",
+    "shell"
+   ]
+  ],
+  [
+   "am I running out of disk space?",
+   [
+    "sys-disks",
+    "settings__checkHealth",
+    "shell"
+   ]
+  ],
+  [
+   "which drives are plugged in?",
+   [
+    "sys-disks"
+   ]
+  ],
+  [
+   "is my SSD healthy?",
+   [
+    "ui-drives"
+   ]
+  ],
+  [
+   "what's the next task?",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "how far along is the local agent?",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "what themes are there?",
+   [
+    "ui-theme",
+    "settings__setTheme"
+   ]
+  ],
+  [
+   "switch to the oasis theme",
+   [
+    "ui-theme",
+    "settings__setTheme"
+   ]
+  ],
+  [
+   "make everything dark",
+   [
+    "ui-theme",
+    "settings__setTheme"
+   ]
+  ],
+  [
+   "is bluetooth on?",
+   [
+    "settings__readBluetooth"
+   ]
+  ],
+  [
+   "connect my headphones",
+   [
+    "settings__connectBluetoothDevice",
+    "settings__readBluetooth"
+   ]
+  ],
+  [
+   "pair my earbuds",
+   [
+    "settings__pairBluetoothDevice"
+   ]
+  ],
+  [
+   "am I on wifi?",
+   [
+    "settings__readNetwork"
+   ]
+  ],
+  [
+   "what wireless networks are around?",
+   [
+    "settings__readNetwork"
+   ]
+  ],
+  [
+   "join the Home wifi",
+   [
+    "settings__connectWifi"
+   ]
+  ],
+  [
+   "turn off wi-fi",
+   [
+    "settings__setWifiPower"
+   ]
+  ],
+  [
+   "is the internet working?",
+   [
+    "settings__readNetwork"
+   ]
+  ],
+  [
+   "turn on the VPN",
+   [
+    "settings__setVpn"
+   ]
+  ],
+  [
+   "is ollama running?",
+   [
+    "sys-service"
+   ]
+  ],
+  [
+   "restart ollama",
+   [
+    "sys-service"
+   ]
+  ],
+  [
+   "did any services fail?",
+   [
+    "sys-service",
+    "settings__checkHealth",
+    "system-check"
+   ]
+  ],
+  [
+   "is the system healthy?",
+   [
+    "system-check",
+    "settings__checkHealth"
+   ]
+  ],
+  [
+   "are there updates?",
+   [
+    "system-updates",
+    "settings__checkUpdates"
+   ]
+  ],
+  [
+   "upgrade nixos",
+   [
+    "settings__upgradeSystem",
+    "sysbuild"
+   ]
+  ],
+  [
+   "go back to the previous system version",
+   [
+    "settings__rollbackSystem",
+    "sysbuild"
+   ]
+  ],
+  [
+   "rebuild the system",
+   [
+    "sysbuild",
+    "settings__buildSystem"
+   ]
+  ],
+  [
+   "turn the volume down to 30",
+   [
+    "settings__setVolume"
+   ]
+  ],
+  [
+   "it's too loud",
+   [
+    "settings__setVolume"
+   ]
+  ],
+  [
+   "mute the microphone",
+   [
+    "settings__setMute"
+   ]
+  ],
+  [
+   "play sound through the headphones",
+   [
+    "settings__setDefaultOutput"
+   ]
+  ],
+  [
+   "is my mic working?",
+   [
+    "settings__readMicLevels"
+   ]
+  ],
+  [
+   "does the webcam work?",
+   [
+    "settings__readCameraFrame"
+   ]
+  ],
+  [
+   "silence notifications",
+   [
+    "settings__setDoNotDisturb"
+   ]
+  ],
+  [
+   "turn on do not disturb",
+   [
+    "settings__setDoNotDisturb"
+   ]
+  ],
+  [
+   "take a screenshot",
+   [
+    "ui-screenshot"
+   ]
+  ],
+  [
+   "record my screen",
+   [
+    "ui-record"
+   ]
+  ],
+  [
+   "read the text on my screen",
+   [
+    "ui-ocr"
+   ]
+  ],
+  [
+   "say hello out loud",
+   [
+    "ui-say"
+   ]
+  ],
+  [
+   "mount the backup drive",
+   [
+    "sys-mount"
+   ]
+  ],
+  [
+   "format the usb stick",
+   [
+    "sys-format"
+   ]
+  ],
+  [
+   "wipe and partition /dev/sdb",
+   [
+    "sys-partition"
+   ]
+  ],
+  [
+   "move this file to the trash",
+   [
+    "fileop"
+   ]
+  ],
+  [
+   "undo that file move",
+   [
+    "fileop"
+   ]
+  ],
+  [
+   "how much of my Claude plan have I used?",
+   [
+    "settings__readUsage",
+    "claude-statusline"
+   ]
+  ],
+  [
+   "make the window fullscreen",
+   [
+    "ui-fullscreen"
+   ]
+  ],
+  [
+   "what does sysbuild do?",
+   [
+    "sysbuild"
+   ]
+  ],
+  [
+   "what are the remaining user check tasks",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "which tasks are waiting for my check?",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "find the link to apply for anthropic research credits",
+   [
+    "web-search"
+   ]
+  ],
+  [
+   "open the application form in the browser and list its fields",
+   [
+    "browser__browser_fields",
+    "browser__browser_open"
+   ]
+  ],
+  [
+   "bring up the planner",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "show me my usage",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "open task 4ca6154b in the Gantt",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "focus my browser",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "what windows are open?",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "close the settings window",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "show me the Gantt chart",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "switch to kitty",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "move the browser to workspace 2",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "bring up my downloads folder",
+   [
+    "ui-window"
+   ]
+  ],
+  [
+   "open github.com in the browser",
+   [
+    "browser__browser_open",
+    "web-search"
+   ]
+  ],
+  [
+   "get me the latest trouble video",
+   [
+    "files"
+   ]
+  ],
+  [
+   "where is my resume pdf?",
+   [
+    "files"
+   ]
+  ],
+  [
+   "find the photo called beach",
+   [
+    "files"
+   ]
+  ],
+  [
+   "can you move all the assistant related tasks to the General assistant project",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "which github repositories are largest?",
+   [
+    "repos"
+   ]
+  ],
+  [
+   "which of my repos have uncommitted work?",
+   [
+    "repos"
+   ]
+  ],
+  [
+   "how many open tasks are in the planner's System project?",
+   [
+    "planner"
+   ]
+  ],
+  [
+   "can you reconnect my wifi adapter?",
+   [
+    "settings__connectWifi",
+    "settings__setWifiPower",
+    "settings__readNetwork"
+   ]
+  ],
+  [
+   "how many jobs did I apply to this week?",
+   [
+    "jobsearch"
+   ]
+  ],
+  [
+   "have I had any interviews from my applications?",
+   [
+    "jobsearch"
+   ]
+  ],
+  [
+   "what follow-ups are due in my job search?",
+   [
+    "jobsearch"
+   ]
+  ]
+ ]
+}

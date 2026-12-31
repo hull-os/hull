@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# power-menu [X Y] — the bar's power button: a small drop-down with Log out / Restart / Power off (animated icons).
+# Choosing is the confirmation (two clicks in total); Esc or a click outside cancels.
+# tier: apply
+# run-by: the bar's power button (choosing an item is the confirmation)
+# see: docs/desktop.md → Top bar
+x="${1:-}" y="${2:-}"
+at=(); [ -n "$x" ] && [ -n "$y" ] && at=(--at "$x" "$y")
+choice=$(printf 'Log out\tlogout\tsvg=logout\nRestart\treboot\tsvg=restart\nPower off\tpoweroff\tsvg=poweroff\n' | "$HOME/.config/ui/components/ui-menu" "${at[@]}" --placeholder "Power") || exit 0
+case "$choice" in
+    logout)   # same as SUPER+M (hyprland.lua)
+              command -v hyprshutdown >/dev/null 2>&1 && exec hyprshutdown
+              hyprctl dispatch 'hl.dsp.exit()' ;;
+    reboot)   systemctl reboot ;;
+    poweroff) systemctl poweroff ;;
+esac

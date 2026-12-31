@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hull: a desktop an AI agent can manage</title>
+<style>
+  :root { color-scheme: dark; --bg: #0b0b0b; --fg: #ededed; --muted: #9a9a9a; --line: #2a2a2a; }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 Inter, system-ui, sans-serif; margin: 0; }
+  main { max-width: 42rem; margin: 0 auto; padding: 4rem 1.5rem; }
+  h1 { font-size: 2rem; font-weight: 600; margin: 0 0 .5rem; }
+  h2 { font-size: 1.1rem; font-weight: 600; margin: 2.5rem 0 .5rem; }
+  p, li { color: var(--muted); }
+  p.lead { color: var(--fg); font-size: 1.1rem; }
+  code { background: #161616; border: 1px solid var(--line); padding: .05rem .3rem; }
+  pre { background: #161616; border: 1px solid var(--line); padding: .75rem; overflow-x: auto; }
+  a { color: var(--fg); }
+  .box { border: 1px solid var(--line); padding: 1rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hull</h1>
+  <p class="lead">A desktop an AI agent can manage. Sign in to your own assistant, ask it to change the computer, approve what it proposes, and undo it with one command. It runs in a virtual machine, so nothing is at risk.</p>
+
+  <h2>Download</h2>
+  <div class="box">
+    <p><strong>Not published yet.</strong> The download link, the checksum and the signing key go here with the first public release.</p>
+    <!-- RELEASE: replace with the image link, its SHA256, size and the release signature -->
+  </div>
+
+  <h2>What you need</h2>
+  <ul>
+    <li>A computer with virtualisation and about 6 GB of memory to give the VM.</li>
+    <li>QEMU (virt-manager) on Linux, or UTM on macOS. Tested so far: QEMU with KVM on Linux. Not tested yet: UTM and Apple silicon. x86-64 only.</li>
+    <li>About 15 GB of free disk.</li>
+    <li>An account with Claude Code or Codex if you want one; without one, a small local model (slow without a graphics card).</li>
+  </ul>
+
+  <h2>Two minutes</h2>
+  <ol>
+    <li>Boot the image and make a password.</li>
+    <li>Sign in to your assistant in the welcome window.</li>
+    <li>Ask: "Make the top bar a bit taller." Approve. Then: "Show me everything you changed today, and undo the last change."</li>
+  </ol>
+
+  <h2>What it can and cannot promise</h2>
+  <p>Risky actions are shown and run only after you approve; secret files are refused; every change can be rolled back. An assistant with a shell of its own can still reach around the gate, and the virtual machine is the boundary for your own computer. This is an early release.</p>
+
+  <h2>More</h2>
+  <p><a href="README.md">README</a> · <a href="DEMO.md">The demo script</a> · <a href="https://github.com/hull-os">Code</a> · <a href="README.md#source-code">Source of every package</a> · <a href="https://github.com/hull-os/hull/issues">Report a problem</a></p>
+  <p>hull.kyser.ai</p>
+</main>
+</body>
+</html>

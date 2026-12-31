@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>/*ICONS_CSS*/</style>
+<style>/*BAR_CSS*/</style>
+</head>
+<body>
+<div class="bar">
+  <div class="side left">
+    <button class="btn ico-host" data-click="start" title="Start">/*ICON:start*/</button>
+    <div class="workspaces" id="ws"></div>
+  </div>
+  <div class="center"><button class="clock" id="clock" data-click="clock"></button></div>
+  <div class="side right">
+    <button class="btn wide" id="sysbuild" data-click="sysbuild"><span class="track"><span class="fill"></span></span><span class="label" id="sbtext"></span><span class="label" id="sbqueue"></span></button>
+    <button class="btn ico-host wide" id="recbtn" data-click="record" title="Record the screen (OBS)">/*ICON:record*/<span class="label" id="rectime"></span></button>
+    <button class="btn ico-host" id="recpause" data-click="record-pause" title="Pause recording">/*ICON:pause*/</button>
+    <button class="btn ico-host" data-click="claude" data-right="claude-view" title="Ask Claude (right-click: open the thread)">/*ICON:claude*/</button>
+    <button class="btn ico-host" data-click="mic" title="Talk to Claude">/*ICON:mic*/</button>
+    <button class="btn ico-host" data-click="terminal" title="Terminal">/*ICON:terminal*/</button>
+    <button class="btn ico-host" data-click="sidebar" title="Sidebar (SUPER+B)">/*ICON:sidebar*/</button>
+    <button class="btn ico-host" data-click="volume" id="volbtn" title="Volume (click: mute, scroll: change)">/*ICON:volume*/</button>
+    <button class="btn ico-host" data-click="bluetooth" title="Bluetooth">/*ICON:bluetooth*/</button>
+    <button class="btn ico-host wide" data-click="network" title="Network">/*ICON:wifi*//*ICON:wired*/<span class="label" id="net"></span></button>
+    <button class="btn ico-host" data-click="power" title="Log out / restart / power off">/*ICON:power*/</button>
+  </div>
+</div>
+<script>/*BAR_JS*/</script>
+</body></html>

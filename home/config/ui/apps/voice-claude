@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# voice-claude — the bar's mic button: click to start talking, click again to send the transcription to the Claude thread.
+# tier: do
+# touches: mic
+# run-by: the bar's mic button
+# see: docs/desktop.md → Top bar
+C="$HOME/.config/ui/components"; V="$HOME/.local/share/ui-voice"
+if [ -f "$V/listen.pid" ] && kill -0 "$(cat "$V/listen.pid")" 2>/dev/null; then
+    "$C/ui-sound" stop &
+    pkill -RTMIN+8 -x .waybar-wrapped                      # bar: back to idle icon
+    touch "$V/transcribing"                                 # bar: transcribing (dots) until done
+    text=$("$C/ui-listen")
+    rm -f "$V/transcribing"
+    if [ -z "${text// }" ]; then
+        "$C/ui-notify" --app Claude --title "Didn't catch that" --body "No speech recognised."
+        exit 0
+    fi
+    out=$("$HOME/.local/bin/message" send "thread:${CLAUDE_ACCOUNT:-$("$HOME/.local/bin/hull-accounts" default)}" "$text") \
+        || { "$C/ui-notify" --app Claude --title "Couldn't reach Claude" --body "$out"; exit 1; }
+    case "$out" in
+        *queued*) "$C/ui-notify" --app Claude --title "Queued for Claude" --body "It is mid-turn: typed in when its turn ends. $text" ;;
+        *) "$C/ui-notify" --app Claude --title "Sent to Claude" --body "$text" ;;
+    esac
+else
+    "$C/ui-listen" 2>/dev/null
+    "$C/ui-sound" start &
+    pkill -RTMIN+8 -x .waybar-wrapped                      # bar: recording icon
+fi

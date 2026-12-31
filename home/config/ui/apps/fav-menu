@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# fav-menu — the favourites drop-down (list: ~/.config/favorites, read by the menu process). Built from ui-menu + ui-open-in.
+#   fav-menu <0xWINDOW> <x> <y>    from a tab's + button: the menu grows out of the +, the pick opens as a tab there
+#   fav-menu --rightmost <x> <y>   from the start button: open it in the right-most window
+# A favourite marked `single` (one window only) is dimmed and can't be picked while a window of its class is open.
+# tier: show
+# run-by: hyprtabs + button, the bar's start button
+# see: docs/desktop.md → Favourites
+C="$HOME/.config/ui/components"
+target="$1"; x="${2:-8}"; y="${3:-32}"
+anchor=(); [[ "$target" == 0x* ]] && anchor=(--anchor plus)
+cmd=$("$C/ui-menu" --favorites --at "$x" "$y" "${anchor[@]}" --placeholder "Open…") || exit 0
+exec "$C/ui-open-in" "$target" "$cmd"

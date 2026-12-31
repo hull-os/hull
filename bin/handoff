@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""handoff — hand a planner task to the model or Claude account that should do it now (docs/orchestration.md → 5).
+
+  handoff TASK [--to auto|any|SURFACE|PIN] [--kind chat|read|chore|code] [--private] [--repo PATH] [--dry-run] [--json]
+      asks `usage pick` (auto: the task's assignee pins it, e.g. "claude"; any: no pin; or a surface / pin such as
+      claude, claude:desktop:NAME, opencode:gemini-3.8-flash), then delivers it the way that surface takes work:
+      - Claude CLI account → a one-line brief sent to its persistent thread through `message send` (typed in at once, or
+        queued until its turn ends when it is mid-turn; refused-then-queued while a prompt waits for the owner there)
+      - Claude desktop account → the task is marked for it (assignee claude:desktop:NAME) and a notification opens that
+        app; its next session finds it with `planner next` (a desktop session can't be started from outside)
+      - free cloud / local model → the agent: a coding job (chore / code: OpenCode in --repo, or the first ~/src or
+        ~/GitHub path in the task's notes) or a turn (chat / read), in its own conversation in the Assistant; a finished
+        job's task shows "user check" until the owner chooses
+      Every hand-off adds a planner note and a "handoff" record to the spend log. With none that has room: a note saying
+      when one will (exit 1); --dry-run only says where it would go.
+  handoff run [--dry-run]
+      the runner (a timer runs it every 5 minutes: handoff-runner.timer): every open, not-started task assigned to one
+      model or account (for opencode:gemini-3.8-flash, local:qwen3:8b, groq…, claude:cli:ACCOUNT, claude:desktop:NAME;
+      not plain "claude") whose predecessors are done and whose scheduled start has come is handed off and marked
+      started. One that can't go yet gets a note once, not every run. A task it dispatched counts as done for its
+      successors only once it passed its check; one marked done without a check is checked first
+  handoff check TASK [--dry-run] [--json]
+      is the dispatched task's "done when" met? Its evidence (outputs, notes, whether the commits and files they name
+      exist, a report's start) goes to a model with no tools (the agent's judge: a free cloud model, the local one for a
+      private task). Met → a "Checked: met" line and the task done. Not met → a "Checked: not met" line saying what's
+      missing, the task reopened for the runner to send again; the second time, it waits for the owner (user check)
+tier: do
+tier read: --dry-run
+touches: network
+run-by: the agent's code tool (Hand to Claude), the agent (handing work it shouldn't do itself)
+see: docs/orchestration.md → 5. Hand-offs, one command
+card run: -
+card: action handoff
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts: ~/.config/hull/accounts.toml
+BIN = HOME / ".local" / "bin"
+APPS = HOME / ".config" / "ui" / "apps"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state")
+SPEND = Path(os.environ.get("USAGE_SPEND") or STATE / "usage" / "spend.jsonl")
+AGENT_SOCK = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "agent.sock"
+CLI_ACCOUNTS = {k: k for k in acct.keys()}   # usage's CLI name → claude-session's (the same)
+# the desktop app of each account: its default data folder needs no flag, any other is opened with --user-data-dir
+DESKTOP_OPEN = {a.name.lower(): ("claude-desktop" if a.desktop in (None, HOME / ".config" / "Claude") else f"claude-desktop --user-data-dir={a.desktop}")
+                for a in acct.ACCOUNTS}
+REPO_IN_NOTES = re.compile(r"(~/(?:src|GitHub)/[A-Za-z0-9._-]*[A-Za-z0-9_-])")   # not a sentence's full stop
+# a task assigned to one model or one account (not just "claude"): the runner starts it when its time comes
+SPECIFIC = re.compile(r"^((opencode|local|groq|gemini)(:|$)|claude:(cli|desktop):)")
+NOTES = STATE / "handoff" / "runner.json"   # what the runner last said on each task (a note only when it changes)
+
+
+def exe(name):
+    for c in (BIN / name, APPS / name):
+        if c.exists():
+            return str(c)
+    return shutil.which(name) or name
+
+
+def run(*cmd, **kw):
+    return subprocess.run([exe(cmd[0]), *cmd[1:]], capture_output=True, text=True, timeout=kw.pop("timeout", 60), **kw)
+
+
+def tasks():
+    r = run("planner", "ls", "--all", "--json")
+    if r.returncode:
+        raise SystemExit(f"handoff: planner ls failed: {(r.stderr or r.stdout).strip()[:200]}")
+    return json.loads(r.stdout)
+
+
+def brief(task, choice):
+    """What a Claude thread is told: one line (it's typed into a terminal), pointing at the task's notes."""
+    tid = task["id"][:8]
+    inputs = (" Inputs from the tasks linked before it: " + " | ".join(task["inputs"]) + ".") if task.get("inputs") else ""
+    return (f"Planner task {tid}: {task['title']} — handed to you by handoff ({choice['surface']}: {choice['why']}). "
+            f"Run `planner start {tid}` and `planner show {tid}` for its notes, follow CLAUDE.md's loop, record what it "
+            f"produced for the tasks after it with `planner output {tid} \"…\"` (a commit, a path, a value), and finish "
+            f"with `planner done {tid}` (or a sysbuild --completes / --then-check build).{inputs}")
+
+
+OUTPUT_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} — Output: (.+)$", re.M)
+
+
+def inputs_of(task, env=None):
+    """What the task's linked predecessors produced: their `planner output` lines, as "title: text". A private
+    predecessor is seen only where the caller may see private tasks (env=unhidden() for a private task)."""
+    found = []
+    for link in task.get("predecessors") or []:
+        r = run("planner", "show", link["id"], "--json", env=env) if env else run("planner", "show", link["id"], "--json")
+        try:
+            pred = json.loads(r.stdout) if r.returncode == 0 else {}
+        except ValueError:
+            continue
+        found += [f"{pred.get('title', '?')}: {m.group(1).strip()}" for m in OUTPUT_LINE.finditer(pred.get("description") or "")]
+    return found
+
+
+def chore_text(task):
+    notes = (task.get("description") or "").strip()
+    text = task["title"] + (f"\n\n{notes}" if notes else "")
+    if task.get("inputs"):
+        text += "\n\nInputs from the tasks linked before this one:\n" + "\n".join(f"- {x}" for x in task["inputs"])
+    return text
+
+
+def route(task, choice, kind, repo=None):
+    """How the picked surface takes this task: {how, …} — what deliver() does, kept apart so tests can check it."""
+    s = choice["surface"]
+    if s.startswith("claude:cli:"):
+        acc = s.split(":", 2)[2].lower()
+        return {"how": "thread", "account": CLI_ACCOUNTS.get(acc, acc), "text": brief(task, choice), "why": f"{choice['surface']}: {choice['why']}"}
+    if s.startswith("claude:desktop:"):
+        name = s.split(":", 2)[2]
+        return {"how": "desktop", "assignee": s.lower(), "open": DESKTOP_OPEN.get(name.lower(), "claude-desktop"),
+                "title": f"For Claude ({name}): {task['title'][:80]}",
+                "body": f"Open Claude {name}: its next session picks it up with planner next ({task['id'][:8]})."}
+    pinned = (task.get("assignee") or "").lower()
+    backend = (pinned if pinned.startswith("local:") else f"local:{_local_model()}") if s == "local" else s
+    if kind in ("chore", "code"):
+        repo = repo or next(iter(REPO_IN_NOTES.findall(task.get("description") or "")), None)
+        if not repo:
+            return {"how": "none", "why": "a coding chore needs a repo: --repo, or a ~/src / ~/GitHub path in its notes"}
+        return {"how": "job", "backend": backend, "repo": os.path.expanduser(repo), "text": chore_text(task)}
+    return {"how": "turn", "backend": backend, "text": chore_text(task), "kind": kind}
+
+
+def _local_model():
+    return os.environ.get("AGENT_MODEL", "qwen3:8b")
+
+
+def agent(req):
+    """Send one request to the agent service; return once it says which conversation it's in (the work goes on)."""
+    with socket.socket(socket.AF_UNIX) as c:
+        c.settimeout(30)
+        c.connect(str(AGENT_SOCK))
+        c.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = c.recv(65536)
+            if not chunk:
+                raise RuntimeError("the agent closed without starting it")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                ev = json.loads(line)
+                if ev.get("event") == "conversation":
+                    return ev["id"]
+                if ev.get("event") == "error":
+                    raise RuntimeError(ev.get("message"))
+
+
+def deliver(task, r):
+    """Do it. Returns (ok, ref, what was done)."""
+    if r["how"] == "thread":
+        # through the message inbox: queued while the thread is mid-turn (never typed over its work), linked to the task
+        # once typed in; the account is the one `usage pick` chose, recorded in the message
+        p = run("message", "send", f"thread:{r['account']}", r["text"], "--from", "handoff", "--task", task["id"],
+                "--why", r.get("why") or "handoff")
+        ok = p.returncode == 0
+        if not ok:
+            return False, f"thread:{r['account']}", (p.stderr or p.stdout).strip()[:200]
+        # `message send` prints "message:ID STATE: how or note". Keep STATE: "queued" is not a failure, it is typed in by the
+        # next delivery pass (every minute) or when the thread's turn ends; cutting it off made a wait read like an error
+        head, _, rest = p.stdout.strip().partition(": ")
+        state = head.rsplit(" ", 1)[-1]
+        what = rest or "sent"
+        if state == "queued":
+            what = f"queued, will be typed in (retried every minute; `message ls --all` shows it): {rest}".rstrip(": ")
+        return True, f"thread:{r['account']}", what + f" ({r['account']})"
+    if r["how"] == "desktop":
+        run("planner", "edit", task["id"], "--assignee", r["assignee"])
+        run("ui-notify", "--title", r["title"], "--body", r["body"], "--open", r["open"], "--replace", f"handoff-{task['id'][:8]}")
+        return True, r["assignee"], f"marked for {r['assignee']} and the owner notified"
+    if r["how"] in ("job", "turn"):
+        req = ({"op": "code", "repo": r["repo"], "task": r["text"], "backend": r["backend"], "planner": task["id"]}
+               if r["how"] == "job" else {"op": "send", "text": r["text"], "backend": r["backend"], "task": task["id"],
+                                          **({"kind": r["kind"]} if r.get("kind") else {}),
+                                          **({"local": True} if r.get("local") else {})})
+        try:
+            cid = agent(req)
+        except (OSError, RuntimeError, ValueError) as err:
+            return False, None, f"the agent didn't take it: {err}"
+        return True, f"conversation:{cid}", (f"a coding job with {r['backend']} in {r['repo']}" if r["how"] == "job"
+                                             else f"a turn with {r['backend']}") + " (in the Assistant)"
+    return False, None, r.get("why", "nowhere to send it")
+
+
+def record(task, surface, ref, outcome, path=None):
+    path = path or SPEND
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "kind": "handoff", "task": task["id"],
+           "surface": surface, "ref": ref, "outcome": outcome}
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def when_text(iso):
+    t = dt.datetime.fromisoformat(iso).astimezone()
+    return t.strftime("%a %d %b %H:%M")
+
+
+def note_once(tid, text, path=None, force=False):
+    """The runner's planner note: only when it differs from what it last said on that task (it runs every few
+    minutes; a task that waits would get the same note each time). force: written anyway (a delivery)."""
+    path = path or NOTES
+    try:
+        said = json.loads(path.read_text())
+    except (OSError, ValueError):
+        said = {}
+    if said.get(tid) == text and not force:
+        return False
+    said[tid] = text
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(said, indent=1))
+    run("planner", "note", tid, text, env=unhidden())
+    return True
+
+
+def is_private(task):
+    return bool(task.get("private") or task.get("privateFrom"))
+
+
+def unhidden():
+    """The environment without what makes planner hide private tasks (a Claude Code session)."""
+    return {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "PLANNER_HIDE_PRIVATE")}
+
+
+def full_task(task):
+    """A private task as the local agent gets it: its title and notes (planner hides them in a Claude Code session,
+    where handoff may be run; they go only to the local model here, never into handoff's own output)."""
+    r = run("planner", "show", task["id"], "--json", env=unhidden())
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else task
+    except ValueError:
+        return task
+
+
+def hand(task, to="auto", kind=None, private=False, repo=None, dry=False, out=print, once=False, avoid=(),
+         unattended=False):
+    """Hand one task over. once (the runner): a note only when it says something new, and a failed delivery
+    recorded only then. A private task (docs/apps.md → Private tasks) goes only to the local model (usage pick sees
+    the flag), as a message marked local, and what it says is never printed."""
+    private = private or is_private(task)
+    def note(text):   # handoff's own words, so a private task's note may be written from a Claude session too
+        return note_once(task["id"], text) if once else (run("planner", "note", task["id"], text, env=unhidden()) and True)
+    cmd = ["usage", "pick", task["id"], "--json"]
+    if to and to not in ("auto",):
+        cmd += ["--to", to]
+    for s in avoid:   # a retry: not where it failed or stalled
+        cmd += ["--avoid", s]
+    if unattended:    # the runner: nobody to click a desktop notification, so a CLI (docs/orchestration.md)
+        cmd.append("--unattended")
+    if kind:
+        cmd += ["--kind", kind]
+    if private:
+        cmd.append("--private")
+    p = run(*cmd)
+    try:
+        choice = json.loads(p.stdout)
+    except ValueError:
+        out(f"handoff: usage pick failed: {(p.stderr or p.stdout).strip()[:200]}")
+        return 2, None
+    kind = choice.get("kind_of_work") or kind
+    tid = task["id"][:8]
+    if not choice.get("surface"):
+        later = f"; {choice['then']} at {when_text(choice['when'])}" if choice.get("when") else ""
+        msg = f"{choice['why']}{later}"
+        out(f"{tid}: not handed off: {msg}")
+        if not dry:
+            note(f"handoff: waits — {msg}")
+        return 1, {"choice": choice}
+    if private:
+        if not choice["surface"].startswith("local"):   # usage pick refuses cloud surfaces for it; never risk it
+            out(f"{tid}: not handed off: private, and {choice['surface']} isn't this machine")
+            return 1, {"choice": choice}
+        task = full_task(task)
+        task = {**task, "inputs": inputs_of(task, unhidden())}
+    else:
+        task = {**task, "inputs": inputs_of(task)}
+    r = route(task, choice, kind, repo)
+    if private:
+        r["local"] = True
+    shown = {**r, "text": "(private)"} if private and "text" in r else r
+    if dry:
+        out(f"{tid}: would go to {choice['surface']} ({choice['why']}) as {r['how']}"
+            + (f": {r.get('why')}" if r["how"] == "none" else ""))
+        return (0 if r["how"] != "none" else 1), {"choice": choice, "route": shown}
+    ok, ref, what = deliver(task, r)
+    said = f"handoff: {'to' if ok else 'failed for'} {choice['surface']} — {what}"
+    # a delivery is always written, even when it reads like the last one: what came back is counted from it (its
+    # output and its check, Done is checked); only waits and failures are said once
+    if (note_once(task["id"], said, force=True) if ok and once else note(said)) or ok:
+        record(task, choice["surface"], ref, "delivered" if ok else "failed")
+    out(f"{tid}: {'handed to' if ok else 'not handed to'} {choice['surface']}: {what}")
+    return (0 if ok else 1), {"choice": choice, "route": shown, "ok": ok, "ref": ref}
+
+
+DONE_WHEN = re.compile(r"\*\*(?:What / )?done when:\*\*\s*(.+?)(?=\n\s*\n|\n\*\*|\Z)", re.I | re.S)
+CHECKED = re.compile(r"^\d{4}-\d{2}-\d{2} — Checked: (met|not met) — (.*)$", re.M)
+HANDED = re.compile(r"^(\d{4}-\d{2}-\d{2}) — handoff: to ", re.M)
+CHECK_SINCE = "2026-12-31"   # hand-offs from this day on are checked; earlier ones count as done as they were
+COMMIT = re.compile(r"\bcommit ([0-9a-f]{7,40})\b.*?\((/[^)\s]+)\)")
+PATH = re.compile(r"(?<![\w/])((?:~|/home|/tmp|/srv|/etc)/[\w./-]*\w)")
+TRIES = 2   # checks a task may fail before it waits for the owner
+
+
+def done_when(task):
+    """What counts as done: the notes' "Done when:" (or "What / done when:") paragraph, else the title."""
+    m = DONE_WHEN.search(task.get("description") or "")
+    return " ".join(m.group(1).split())[:1500] if m else task["title"]
+
+
+def dispatched(task):
+    """handoff gave it to a model or account (a "handoff: to …" note, on or after CHECK_SINCE), so its done is checked
+    before successors start."""
+    dates = HANDED.findall(task.get("description") or "")
+    return bool(dates) and dates[-1] >= CHECK_SINCE
+
+
+def last_check(task):
+    """The verdict of the last check since the last hand-off: "met", "not met" or None (not checked since)."""
+    notes = task.get("description") or ""
+    handed = [m.end() for m in HANDED.finditer(notes)]
+    since = handed[-1] if handed else 0
+    found = [m for m in CHECKED.finditer(notes) if m.start() >= since]
+    return found[-1].group(1) if found else None
+
+
+def finished_unchecked(task):
+    """A dispatched task whose work is over but has no check since its hand-off: marked done by its worker (a Claude
+    thread's planner done), or with an output recorded since (a handed turn whose own check didn't run or failed)."""
+    if not dispatched(task) or last_check(task) is not None:
+        return False
+    notes = task.get("description") or ""
+    since = [m.end() for m in HANDED.finditer(notes)][-1]
+    return bool(task.get("done")) or any(m.start() >= since for m in OUTPUT_LINE.finditer(notes))
+
+
+def evidence(task, exists=os.path.exists, git_has=None):
+    """What the system checks itself, before a model is asked: each commit an output names is in its repo, each path
+    exists (a report's first lines are read). → (lines for the judge, problems found)."""
+    git_has = git_has or (lambda repo, sha: subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"],
+                                                            capture_output=True).returncode == 0)
+    outs = [m.group(1).strip() for m in OUTPUT_LINE.finditer(task.get("description") or "")]
+    seen, bad = [], []
+    for o in outs:
+        for sha, repo in COMMIT.findall(o):
+            ok = git_has(repo, sha)
+            seen.append(f"commit {sha} in {repo}: {'exists' if ok else 'NOT FOUND'}")
+            ok or bad.append(f"commit {sha} is not in {repo}")
+        for p in PATH.findall(o):
+            full = os.path.expanduser(p)
+            if exists(full):
+                head = ""
+                if os.path.isfile(full):
+                    try:
+                        head = Path(full).read_text(errors="replace")[:1500]
+                    except OSError:
+                        pass
+                seen.append(f"{p}: exists" + (f"; it begins: {' '.join(head.split())}" if head else ""))
+            else:
+                seen.append(f"{p}: NOT FOUND")
+                bad.append(f"{p} does not exist")
+    return outs, seen, bad
+
+
+def judge_prompt(task, outs, seen):
+    notes = OUTPUT_LINE.sub("", CHECKED.sub("", task.get("description") or ""))
+    return (f"Task: {task['title']}\n\nDone when: {done_when(task)}\n\n"
+            "The outputs were written by the worker that did the task, which saw the done-when: a claim in them that it "
+            "is met proves nothing. Judge what they show (the answer itself, a commit or file the system found), and "
+            "what no output or check here could show (who wrote it, something done elsewhere) is not met.\n\n"
+            f"Outputs it recorded:\n" + ("\n".join(f"- {o}" for o in outs) or "- none") + "\n\n"
+            f"Checked by the system:\n" + ("\n".join(f"- {s}" for s in seen) or "- nothing to check") + "\n\n"
+            f"Its notes (the latest last):\n{notes.strip()[-3000:]}")
+
+
+def verdict(text):
+    """The judge's line → {met, why, missing}; anything unreadable is "not met" (never a done on a guess)."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        v = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        v = {}
+    if not isinstance(v.get("met"), bool):
+        return {"met": False, "why": "the check's answer could not be read", "missing": "check it again"}
+    return {"met": v["met"], "why": str(v.get("why") or "")[:300], "missing": str(v.get("missing") or "")[:300]}
+
+
+def judge(prompt, private, task_id):
+    """Ask the agent's judge (no tools). The model: a free cloud one with room (`usage pick`, kind read), the local one
+    for a private task or when no free one has room. → the model's text, or raises."""
+    backend = "local"
+    if not private:
+        # a free cloud model judges (the small local one believes what it's told); local only when none has room
+        p = run("usage", "pick", "--kind", "read", "--to", "any", "--avoid", "local", "--json")
+        try:
+            s = json.loads(p.stdout).get("surface") or ""
+        except ValueError:
+            s = ""
+        backend = s if s and not s.startswith("claude") else "local"
+    req = {"op": "judge", "prompt": prompt, "backend": backend, "task": task_id, **({"local": True} if private else {})}
+    with socket.socket(socket.AF_UNIX) as c:
+        c.settimeout(600)
+        c.connect(str(AGENT_SOCK))
+        c.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = c.recv(65536)
+            if not chunk:
+                raise RuntimeError("the agent closed without a verdict")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                ev = json.loads(line)
+                if ev.get("event") == "result":
+                    return ev.get("text") or ""
+                if ev.get("event") == "error":
+                    raise RuntimeError(ev.get("message"))
+
+
+def check(task, dry=False, out=print, ask=judge, locks=None):
+    """Check one task's done-when against its evidence and act on the verdict, one check of a task at a time (the
+    agent's background check and the runner's could meet). → (exit code, the verdict)."""
+    import fcntl
+    folder = locks or STATE / "handoff" / "checks"
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / f"{task['id']}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            out(f"{task['id'][:8]}: being checked already")
+            return 3, None
+        if not dry:   # what the other check may have just written
+            r = run("planner", "show", task["id"], "--json", env=unhidden())
+            try:
+                task = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else task
+            except ValueError:
+                pass
+            if dispatched(task) and last_check(task) is not None and not task.get("_recheck"):
+                out(f"{task['id'][:8]}: checked already ({last_check(task)})")
+                return (0 if last_check(task) == "met" else 1), None
+        return _check(task, dry, out, ask)
+
+
+def _check(task, dry, out, ask):
+    tid = task["id"][:8]
+    private = is_private(task)
+    if private:
+        task = full_task(task)
+    if waits_for_owner(task):
+        out(f"{tid}: waits for the owner (user check): not checked here")
+        return 1, None
+    outs, seen, bad = evidence(task)
+    if bad:
+        v = {"met": False, "why": "; ".join(bad), "missing": "; ".join(bad)}
+    else:
+        try:
+            v = verdict(ask(judge_prompt(task, outs, seen), private, task["id"]))
+        except (OSError, RuntimeError, ValueError) as err:
+            out(f"{tid}: not checked: {err}")
+            return 2, None
+    shown = (lambda s: "(private)") if private else (lambda s: s)
+    if dry:
+        out(f"{tid}: {'met' if v['met'] else 'not met'}: {shown(v['why'])}")
+        return (0 if v["met"] else 1), v
+    env = unhidden()
+    line = f"Checked: met — {v['why']}" if v["met"] else f"Checked: not met — {v['missing'] or v['why']}"
+    r = run("planner", "note", task["id"], line, env=env)
+    if r.returncode:   # the verdict can't be recorded (notes full): act on nothing, say so
+        out(f"{tid}: checked ({'met' if v['met'] else 'not met'}) but not recorded: {(r.stderr or r.stdout).strip()[:150]}")
+        return 2, v
+    if v["met"]:
+        if not task.get("done"):
+            run("planner", "done", task["id"], env=env)
+        out(f"{tid}: checked: met")
+        return 0, v
+    failed = len([m for m in CHECKED.finditer(task.get("description") or "") if m.group(1) == "not met"]) + 1
+    if task.get("done"):
+        run("planner", "done", task["id"], "--undo", env=env)
+    if failed >= TRIES or len(attempts(task)) >= MAX_ATTEMPTS:
+        give_up(task, f"didn't pass its done-when check ({failed} time{'s' if failed != 1 else ''}, "
+                      f"{len(attempts(task))} attempt{'s' if len(attempts(task)) != 1 else ''})", env)
+        out(f"{tid}: checked: not met ({failed} times): waits for the owner")
+    else:
+        run("planner", "start", task["id"], "--undo", env=env)   # not started: the runner sends it again
+        out(f"{tid}: checked: not met: reopened for the runner")
+    return 1, v
+
+
+ATTEMPT = re.compile(r"^(\d{4}-\d{2}-\d{2}) — handoff: (to|failed for) (\S+) — ", re.M)
+MAX_ATTEMPTS = 3          # deliveries (and failed ones) before a task waits for the owner
+STALL_TURN_MIN = 20       # an agent conversation that hasn't moved for this long has stalled (approvals give up at 10)
+STALL_THREAD_H = 6        # a Claude thread or desktop session with no result after this long
+
+
+def attempts(task):
+    """Its hand-offs since checking began, oldest first: [(date, "to" | "failed for", surface)]."""
+    return [m.groups() for m in ATTEMPT.finditer(task.get("description") or "") if m.group(1) >= CHECK_SINCE]
+
+
+def waits_for_owner(task):
+    return "user check" in (task.get("status"), (task.get("build") or {}).get("status") if isinstance(task.get("build"), dict)
+                            else task.get("build"))
+
+
+def last_handoff(task_id, path=None):
+    """The spend log's record of the task's latest delivery: {at, surface, ref}, or None."""
+    path = path or SPEND
+    last = None
+    try:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                if task_id not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("kind") == "handoff" and r.get("task") == task_id and r.get("outcome") == "delivered":
+                    last = r
+    except OSError:
+        return None
+    return last
+
+
+CONVERSATIONS = STATE / "agent" / "conversations"
+
+
+def stalled(task, now=None, convs=None, spend=None):
+    """Why a dispatched task in progress has stalled, or None: no output and no check since its hand-off, and its
+    conversation unchanged for STALL_TURN_MIN (an agent turn or job), or no result STALL_THREAD_H after a Claude thread
+    or desktop session got it."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if task.get("done") or not dispatched(task) or finished_unchecked(task) or last_check(task) is not None:
+        return None
+    if task.get("status") != "in progress" or waits_for_owner(task):
+        return None
+    rec = last_handoff(task["id"], spend)
+    if not rec:
+        return None
+    at = dt.datetime.fromisoformat(rec["at"])
+    ref = rec.get("ref") or ""
+    if ref.startswith("conversation:"):
+        f = (convs or CONVERSATIONS) / f"{ref.split(':', 1)[1]}.json"
+        try:
+            moved = dt.datetime.fromtimestamp(json.loads(f.read_text()).get("updated") or f.stat().st_mtime, dt.timezone.utc)
+        except (OSError, ValueError):
+            moved = at
+        idle = (now - max(at, moved)).total_seconds() / 60
+        return f"its turn on {rec['surface']} hasn't moved for {idle:.0f} min" if idle >= STALL_TURN_MIN else None
+    hours = (now - at).total_seconds() / 3600
+    return f"no result from {rec['surface']} after {hours:.0f} h" if hours >= STALL_THREAD_H else None
+
+
+def give_up(task, why, env=None):
+    """It waits for the owner: user check, saying why and where it was tried."""
+    where = ", ".join(dict.fromkeys(s for _, _, s in attempts(task))) or "nowhere"
+    run("planner", "build", task["id"], "user check", "--detail", f"{why} (tried: {where}); see its notes",
+        env=env or unhidden())
+
+
+def blocked_by(task, byid):
+    """Its predecessors that wait for the owner (so it can't start): [(title, id8, why)]."""
+    out = []
+    for p in task.get("predecessors") or []:
+        t = byid.get(p["id"])
+        if t and not t.get("done") and waits_for_owner(t):
+            b = t.get("build")
+            out.append((t["title"], t["id"][:8], (b.get("detail") if isinstance(b, dict) else "") or "user check"))
+    return out
+
+
+def runnable(ts, now=None):
+    """The runner's tasks: open, not started, assigned to one model or account (SPECIFIC), every predecessor done,
+    and its scheduled start come (the schedule already moved it past a model's reset when no model has room; a task
+    with no length has no start and is ready now)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    # a dispatched predecessor counts only once it passed its check (Done is checked, docs/orchestration.md)
+    done = {t["id"] for t in ts if t.get("done") and (not dispatched(t) or last_check(t) == "met")}
+
+    def due(t):
+        es = (t.get("schedule") or {}).get("earlyStart")
+        return not es or dt.datetime.fromisoformat(es) <= now
+    return [t for t in ts if not t.get("done") and SPECIFIC.match((t.get("assignee") or "").lower())
+            and (t.get("status") in (None, "not started")) and t.get("isTask", True)
+            and all(p["id"] in done for p in t.get("predecessors") or []) and due(t)]
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["run"]:
+        ap = argparse.ArgumentParser(prog="handoff run")
+        ap.add_argument("--dry-run", action="store_true")
+        o = ap.parse_args(argv[1:])
+        # one pass at a time (the timer's and one started by hand): two could hand the same task out twice
+        import fcntl
+        (STATE / "handoff").mkdir(parents=True, exist_ok=True)
+        lock = open(STATE / "handoff" / "run.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("handoff run: another pass is running; this one stops")
+            return 0
+        worst = 0
+        ts = tasks()
+        # finished without a check (a Claude thread's planner done; a turn whose own check failed): check it now,
+        # before its successors go; a check that can't run is tried again next pass (one note, not one per pass)
+        for t in ts:
+            if finished_unchecked(t) and not waits_for_owner(t):
+                msgs = []
+                code, _ = check(t, dry=o.dry_run, out=msgs.append)
+                print("\n".join(msgs))
+                if code == 2 and not o.dry_run:
+                    note_once(t["id"], f"handoff: check not done yet — {msgs[-1].split(': ', 1)[-1] if msgs else 'no answer'}; "
+                                       "the runner tries again")
+                worst = max(worst, 0 if code in (0, 1, 3) else code)
+        # stalled: no result for too long → noted, reopened for another surface (or the owner after MAX_ATTEMPTS)
+        for t in ts:
+            why = stalled(t)
+            if not why:
+                continue
+            print(f"{t['id'][:8]}: stalled: {why}")
+            if o.dry_run:
+                continue
+            run("planner", "note", t["id"], f"Stalled: {why}", env=unhidden())
+            rec = last_handoff(t["id"]) or {}
+            record(t, rec.get("surface"), rec.get("ref"), "stalled")
+            if len(attempts(t)) >= MAX_ATTEMPTS:
+                give_up(t, f"stalled ({why}) after {len(attempts(t))} attempts")
+            else:
+                run("planner", "start", t["id"], "--undo", env=unhidden())
+        if not o.dry_run:
+            ts = tasks()
+        byid = {t["id"]: t for t in ts}
+        # waiting behind a task that waits for the owner: say so on it, once
+        for t in ts:
+            if not t.get("done") and SPECIFIC.match((t.get("assignee") or "").lower()) and (b := blocked_by(t, byid)):
+                text = "handoff: waits — blocked by " + "; ".join(f"{title} ({i}), which waits for the owner: {w}"
+                                                                    for title, i, w in b)
+                if o.dry_run:
+                    print(f"{t['id'][:8]}: {text}")
+                else:
+                    note_once(t["id"], text)
+        for t in runnable(ts):
+            who = t["assignee"].lower()
+            kind = "code" if who.startswith("claude") else "read" if who.startswith("local") else "chore"
+            tried = attempts(t)
+            if len(tried) >= MAX_ATTEMPTS:
+                if not o.dry_run:
+                    give_up(t, f"no attempt finished after {len(tried)}")
+                print(f"{t['id'][:8]}: waits for the owner: {len(tried)} attempts")
+                continue
+            # a retry goes somewhere it hasn't been (a private one can only stay on this machine)
+            avoid = [] if not tried or is_private(t) else list(dict.fromkeys(s for _, _, s in tried))
+            code, res = hand(t, to="any" if avoid else who, kind=kind, dry=o.dry_run, once=True, avoid=avoid,
+                             unattended=True)
+            if code == 0 and not o.dry_run:
+                run("planner", "start", t["id"])
+            worst = max(worst, code)
+        return worst
+    if argv[:1] == ["check"]:
+        ap = argparse.ArgumentParser(prog="handoff check")
+        ap.add_argument("task")
+        ap.add_argument("--dry-run", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        o = ap.parse_args(argv[1:])
+        hits = [t for t in tasks() if t["id"].startswith(o.task.lower())]
+        if len(hits) != 1:
+            print(f"handoff: {'no task' if not hits else 'several tasks'} match {o.task!r}", file=sys.stderr)
+            return 2
+        r = run("planner", "show", hits[0]["id"], "--json")
+        task = json.loads(r.stdout) if r.returncode == 0 else hits[0]
+        code, v = check(task, o.dry_run, out=(lambda *_: None) if o.json else print)
+        if o.json:
+            print(json.dumps({"verdict": v}, indent=1))
+        return code
+    ap = argparse.ArgumentParser(prog="handoff", description="hand a planner task to the model that should do it now")
+    ap.add_argument("task")
+    ap.add_argument("--to", default="auto")
+    ap.add_argument("--kind", choices=["chat", "read", "chore", "code"])
+    ap.add_argument("--private", action="store_true")
+    ap.add_argument("--repo")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    o = ap.parse_args(argv)
+    ts = tasks()
+    hits = [t for t in ts if t["id"].startswith(o.task.lower())]
+    if len(hits) != 1:
+        print(f"handoff: {'no task' if not hits else 'several tasks'} match {o.task!r}", file=sys.stderr)
+        return 2
+    code, res = hand(hits[0], o.to, o.kind, o.private, o.repo, o.dry_run, out=(lambda *_: None) if o.json else print)
+    if o.json:
+        print(json.dumps(res, indent=1))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

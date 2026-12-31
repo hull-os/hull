@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# hull-key-backup — copy the Hull release signing key to the backup disk, with its SHA-256, so it can be restored.
+# Usage: hull-key-backup [KEY]   KEY defaults to ~/.config/hull/release-signing
+#        HULL_KEY_BACKUP_DIR=DIR overrides the destination (default /mnt/backup/keys/hull-release)
+# Copies the key file without printing it, makes the folder owner-only, and compares checksums of original and copy.
+# Refuses if the backup disk isn't mounted.
+# tier: do
+# see: docs/iso.md
+set -euo pipefail
+
+KEY="${1:-$HOME/.config/hull/release-signing}"
+DEST_ROOT="${HULL_KEY_BACKUP_DIR:-/mnt/backup/keys/hull-release}"
+MOUNT=/mnt/backup
+
+if [ ! -f "$KEY" ]; then
+  echo "hull-key-backup: no key at $KEY (create it first, then run this again)" >&2
+  exit 1
+fi
+if [ -z "${HULL_KEY_BACKUP_DIR:-}" ] && ! mountpoint -q "$MOUNT"; then
+  echo "hull-key-backup: $MOUNT is not mounted; the backup disk must be mounted to back up here" >&2
+  exit 1
+fi
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$DEST_ROOT"
+chmod 700 "$DEST_ROOT"
+DEST="$DEST_ROOT/$(basename "$KEY")-$STAMP"
+cp -p "$KEY" "$DEST"
+chmod 600 "$DEST"
+
+ORIG_SUM=$(sha256sum "$KEY" | cut -d' ' -f1)
+COPY_SUM=$(sha256sum "$DEST" | cut -d' ' -f1)
+if [ "$ORIG_SUM" != "$COPY_SUM" ]; then
+  echo "hull-key-backup: checksums differ; the copy at $DEST is bad, remove it" >&2
+  exit 1
+fi
+echo "backed up $KEY"
+echo "  to      $DEST"
+echo "  sha256  $COPY_SUM"

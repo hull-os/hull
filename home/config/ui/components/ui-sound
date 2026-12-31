@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ui-sound — short, subtle UI sounds.
+#   ui-sound done|error|attention|start|stop
+# tier: show
+# see: docs/ui-library.md → Components
+V="$HOME/.local/share/ui-voice/sounds"; f="$V/${1:-done}.wav"
+[ -f "$f" ] || { echo "unknown sound: $1 (have: $(ls "$V" | sed 's/\.wav//' | tr '\n' ' '))" >&2; exit 1; }
+exec pw-play --volume 0.6 "$f"

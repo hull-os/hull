@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""files — find files and folders on this machine by name, newest first: videos, pictures, songs, documents (where is X, the latest X).
+
+  files find WORDS… [--kind KIND] [--days N] [--in PATH] [--limit N] [--json]
+                              every file or folder whose name holds all the WORDS (case ignored), newest change first;
+                              a line is `file:PATH "NAME"` (a ref, so a reply that quotes it shows chips) then its size and
+                              date. KIND: video | image | audio | doc | folder (by extension; `folder` = folders only).
+                              --days N: only what changed in the last N days. No WORDS with --kind or --days: the newest
+                              of that kind ("my latest screenshots": files find --kind image --days 7)
+  files find … --all          also look inside hidden folders (~/.config, ~/.local…): slower
+  files WORDS…                the same as files find WORDS…
+  --newest / --latest         accepted and change nothing: results are always newest first
+
+A word is split where a file name would split it: "trouble.mp4" looks for names holding trouble and mp4.
+
+Where it looks: your home folder (~/GitHub, ~/Downloads, ~/Pictures, ~/Videos, ~/src, ~/system… all on it) and
+/mnt/backup/shelf (the hard disk's kept files), or only --in PATH. Skips hidden folders (unless --all) and what is
+rebuilt or downloaded by tools: node_modules, .git, build output (dist, build, target), Python venvs and caches, the
+Steam library, and never names a path on the never-read list (home/claude/never-read.toml). With fd, so a search of everything takes well under a second.
+One shape (@chris/ui FilesCard with a query): {query, kind, days, total (how many matched), files: [{path, kind: file |
+folder, size (bytes, files only), mtime (ISO), media: image | video | audio when it is one}]}; at most --limit (40).
+tier: read
+card find: found
+run-by: the local agent, Claude
+see: docs/storage.md → Finding files
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+# a service starts this with a bare PATH (Nix store paths only): the system's own bin, so fd is found
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), "/run/current-system/sw/bin", str(HOME / ".local/bin")])
+ROOTS = [HOME, Path("/mnt/backup/shelf")]
+SKIP = ["node_modules", ".git", "SteamLibrary", ".venv", "venv", "__pycache__", "target", "dist", "build", ".next", "lost+found"]
+KINDS = {
+    "video": {"mp4", "mov", "mkv", "webm", "avi", "m4v"},
+    "image": {"png", "jpg", "jpeg", "webp", "gif", "heic", "svg", "bmp", "tif", "tiff"},
+    "audio": {"wav", "flac", "mp3", "ogg", "m4a", "opus", "aac"},
+    "doc": {"pdf", "md", "txt", "doc", "docx", "odt", "rtf", "xlsx", "csv", "pptx"},
+}
+MEDIA = {e: k for k in ("video", "image", "audio") for e in KINDS[k]}
+
+
+def never_read() -> list[str]:
+    """The never-read list's paths (the system map's `never_read`): their names aren't listed either."""
+    try:
+        got = json.loads((HOME / ".config/ui/build/map.json").read_text()).get("never_read") or []
+    except (OSError, ValueError):
+        return []
+    return [os.path.expanduser(e["path"]) for e in got if isinstance(e, dict) and e.get("path")]
+
+
+def hidden_from_agents(p: str, rules: list[str]) -> bool:
+    return any(fnmatch.fnmatch(p, r) or fnmatch.fnmatch(p + "/", r) for r in rules)
+
+
+def ext(p: str) -> str:
+    return p.rsplit(".", 1)[-1].lower() if "." in os.path.basename(p) else ""
+
+
+def search(words: list[str], kind: str | None, days: float | None, roots: list[Path], hidden: bool) -> list[str]:
+    fd = shutil.which("fd")
+    if not fd:
+        sys.exit("files: fd is not installed")
+    # a word is split where a name would be ("trouble.mp4" → trouble, mp4; "night-drive" → night, drive)
+    words = [t for w in words for t in re.split(r"[^0-9a-z]+", w.lower()) if t]
+    pattern = re.escape(max(words, key=len)) if words else "."
+    argv = [fd, "--ignore-case", "--no-ignore", "--absolute-path", "--color", "never",
+            "--type", "d" if kind == "folder" else "f", *(["--type", "d"] if not kind else []),
+            *(["--hidden"] if hidden else []), *[a for s in SKIP for a in ("--exclude", s)]]
+    if kind in KINDS:
+        argv += [a for e in sorted(KINDS[kind]) for a in ("--extension", e)]
+    if days:
+        argv += ["--changed-within", f"{int(days * 24 * 60)}min"]
+    argv += [pattern, *[str(r) for r in roots if r.is_dir()]]
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=85).stdout
+    except subprocess.TimeoutExpired:
+        sys.exit("files: the search took too long (try --in PATH or fewer --all)")
+    rules = never_read()
+    names = [p.rstrip("/") for p in out.splitlines() if p and not hidden_from_agents(p.rstrip("/"), rules)]
+    return [p for p in names if all(w in os.path.basename(p).lower() for w in words)]
+
+
+def record(p: str) -> dict | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    folder = os.path.isdir(p)
+    rec = {"path": p, "kind": "folder" if folder else "file", "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")}
+    if not folder:
+        rec["size"] = st.st_size
+        if m := MEDIA.get(ext(p)):
+            rec["media"] = m
+    return rec
+
+
+def size_words(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def line(r: dict) -> str:
+    name = os.path.basename(r["path"])
+    bits = [r.get("media") or r["kind"], size_words(r["size"]) if "size" in r else None, datetime.fromisoformat(r["mtime"]).astimezone().strftime("%Y-%m-%d %H:%M")]
+    return f'file:{r["path"]} {json.dumps(name, ensure_ascii=False)}  ' + " · ".join(b for b in bits if b)
+
+
+def cmd_find(a):
+    if not a.words and not a.kind and not a.days:
+        sys.exit("files: give a word of the name, or --kind / --days for the newest (files find trouble --kind video)")
+    roots = [Path(os.path.expanduser(a.within))] if a.within else ROOTS
+    started = time.monotonic()
+    hits = [r for p in search(a.words, a.kind, a.days, roots, a.all) if (r := record(p))]
+    hits.sort(key=lambda r: r["mtime"], reverse=True)
+    got = {"query": " ".join(a.words), "kind": a.kind, "days": a.days, "total": len(hits), "files": hits[: a.limit],
+           "in": [str(r) for r in roots], "ms": round((time.monotonic() - started) * 1000)}
+    if a.json:
+        print(json.dumps({k: v for k, v in got.items() if v not in (None, "")}, ensure_ascii=False))
+        return 0
+    if not hits:
+        print(f"nothing named {got['query']!r}" + (f" ({a.kind})" if a.kind else "") + f" in {', '.join(got['in'])}")
+        return 0
+    print("\n".join(line(r) for r in got["files"]))
+    if len(hits) > a.limit:
+        print(f"… and {len(hits) - a.limit} more (--limit, or more words)")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="files", description="find files and folders by name, newest first")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("find", help="files and folders whose name holds all the words")
+    s.add_argument("words", nargs="*")
+    s.add_argument("--kind", choices=[*KINDS, "folder"])
+    s.add_argument("--days", type=float)
+    s.add_argument("--in", dest="within", metavar="PATH")
+    s.add_argument("--limit", type=int, default=40)
+    s.add_argument("--all", action="store_true", help="also hidden folders")
+    s.add_argument("--newest", "--latest", action="store_true", help="newest first (always so; taken so asking for it works)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_find)
+    argv = sys.argv[1:]
+    if argv and argv[0] not in ("find", "-h", "--help"):
+        argv = ["find", *argv]   # `files WORDS…` is `files find WORDS…`
+    a, unknown = p.parse_known_args(argv)
+    if bad := [u for u in unknown if not u.startswith("--")]:
+        p.error(f"unrecognized arguments: {' '.join(bad)}")
+    if unknown:   # a made-up option (--newest, --sort…): what it asks is already so, or not offered; said, not fatal
+        print(f"files: ignored {' '.join(unknown)} (results are newest first; see files find --help)", file=sys.stderr)
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

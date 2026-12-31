@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""hull-accounts — which Claude accounts this machine has and where each lives (read-only; one file:
+~/.config/hull/accounts.toml, see bin/hull_accounts.py).
+  hull-accounts list            the account keys (the default marked)
+  hull-accounts default         the default account's key
+  hull-accounts table           key, name and desktop folder of each (tab-separated; the window rules read it)
+  hull-accounts FIELD KEY       one field of an account: name, config, tmux, desktop, org, key
+tier: read
+see: docs/claude.md → Accounts
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from hull_accounts import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# ui-window — open or bring up an app (planner, Settings, Chrome, Files, Assistant…), or find, focus, move or close a window (Hyprland).
+#   ui-window list [--json]             every window: app (class), title, workspace, tab group, which is focused;
+#                                       last used first (refs: window:0xADDRESS)
+#   ui-window focus WHAT                bring a window to the front: its workspace, and its tab in a tab strip
+#   ui-window open APP [--new]          open an app (a favourite's name or a window class): a window of it that's
+#                                       already open comes to the front instead, unless --new (a single app never
+#                                       gets a second); a new one opens as a tab in the focused window
+#   ui-window open APP --at PLACE       open an app at a place: a page (settings usage, planner gantt) or one thing
+#                                       (a planner task id, an Assistant conversation id, a folder for files);
+#                                       `ui-window open settings usage` works too
+#   ui-window places [APP] [--json]     where each app can open (home/config/ui/places.toml)
+#   ui-window move WHAT WORKSPACE       move a window to a workspace (a number), staying where you are; a tab
+#                                       moves with its whole tab strip
+#   ui-window close WHAT                close one window (the app may ask to save); asks first
+# WHAT: words of the window's app or title ("chrome", "planner", "AI Studio"), a favourite's name, or 0xADDRESS.
+# Several matching windows: focus/move take the one used last; close refuses and lists them.
+# Never types into a window or moves the pointer.
+# tier: apply
+# tier read: list, places
+# tier show: focus, open
+# tier do: move
+# undo move: ui-window move {2} {before}
+# before: ui-window workspace {2}
+# see: docs/local-agent.md → Windows
+# card open, focus: action show
+# card list: windows
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FAVORITES = Path.home() / ".config/favorites"
+DRY = False
+PLACES = Path.home() / ".config/ui/places.toml"
+MAP = Path.home() / ".config/ui/build/map.json"
+
+
+def hypr(*args):
+    p = subprocess.run(["hyprctl", *args], capture_output=True, text=True)
+    if p.returncode:
+        sys.exit(f"ui-window: hyprctl {' '.join(args[:1])}: {(p.stderr or p.stdout).strip()}")
+    return p.stdout
+
+
+def clients():
+    return [c for c in json.loads(hypr("clients", "-j")) if c.get("mapped")]
+
+
+def favorites():
+    """Name → (command, class, single) from ~/.config/favorites."""
+    out = {}
+    try:
+        lines = FAVORITES.read_text().splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        if not ln.strip() or ln.lstrip().startswith("#") or "=" not in ln:
+            continue
+        name, rest = ln.split("=", 1)
+        cmd, cls, single = ([p.strip() for p in rest.split("|")] + ["", ""])[:3]
+        out[name.strip()] = (os.path.expanduser(cmd.replace("$HOME", str(Path.home()))), cls, single == "single")
+    return out
+
+
+def places():
+    """App (lower case) → {open, places: [(id, title)], item, item_is}; "views" filled from the system map."""
+    import tomllib
+    try:
+        doc = tomllib.loads(PLACES.read_text())
+    except (OSError, ValueError):
+        return {}
+    try:
+        apps = json.loads(MAP.read_text()).get("apps", {})
+    except (OSError, ValueError):
+        apps = {}
+    for app, d in doc.items():
+        ps = d.get("places") or []
+        if ps == "views":
+            ps = [(e["id"], e.get("title") or e["id"]) for e in (apps.get(app) or {}).get("entries", [])
+                  if e.get("kind") == "view"]
+        else:
+            ps = [(x, x) for x in ps]
+        d["places"] = ps
+    return doc
+
+
+def launch(argv, tab=True):
+    """Run a command through Hyprland (the caller may have no display), each word quoted: as a tab in the focused
+    window (hyprtabs, like the + button) when tab and a window is focused, else on its own."""
+    import shlex
+    line = " ".join(shlex.quote(os.path.expanduser(a)) for a in argv).replace("]]", "] ]")
+    active = json.loads(hypr("activewindow", "-j") or "{}") if tab else {}
+    if active.get("address"):
+        hypr("eval", f"hl.plugin.hyprtabs.open_in('address:{active['address']}', [[{line}]])")
+    else:
+        hypr("dispatch", f"hl.dsp.exec_cmd([[{line}]])")
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def app_name(cls, favs):
+    for name, (_, c, _) in favs.items():
+        if c and c == cls:
+            return name
+    return cls
+
+
+# what a kind of app is called, for "focus my browser" / "switch to the terminal" (2026-12-21: "browser" matched no
+# window, since Chrome's class and title don't say it): the favourites that are one
+KINDS = {"browser": ("chrome", "chromium", "firefox", "brave"), "terminal": ("terminal", "kitty"),
+         "editor": ("vs code", "code", "neovim"), "file manager": ("files",), "files": ("files",)}
+
+
+def matches(what, cs, favs):
+    """The windows WHAT names, the one used last first."""
+    if re.fullmatch(r"0x[0-9a-f]+", what):
+        return [c for c in cs if c["address"] == what]
+    w = norm(what)
+    w = re.sub(r"^(my|the) ", "", w)
+    if w in KINDS:
+        kind = [c for n, (_, c, _) in favs.items() if c and any(norm(n) == k or norm(c) == k or k in norm(c).split("-")
+                                                                for k in KINDS[w])]
+        hit = [c for c in cs if c["class"] in kind]
+        if hit:
+            return sorted(hit, key=lambda c: c.get("focusHistoryID", 99))
+    classes = {c for n, (_, c, _) in favs.items() if c and (norm(n) == w or w in norm(n).split() or norm(n) in w)}
+    hit = [c for c in cs if c["class"] in classes]
+    if not hit:
+        words = w.split()
+        hit = [c for c in cs if all(x in norm(c["class"] + " " + c["title"] + " " + app_name(c["class"], favs))
+                                    for x in words)]
+    return sorted(hit, key=lambda c: c.get("focusHistoryID", 99))
+
+
+def show(c, favs):
+    tabs = len(c.get("grouped") or [])
+    return (f"{c['address']}  {app_name(c['class'], favs)} — {c['title'][:70]}  · workspace {c['workspace']['name']}"
+            + (f" · a tab of {tabs}" if tabs > 1 else "") + (" · focused" if c.get("focusHistoryID") == 0 else ""))
+
+
+def one(what, cs, favs, verb):
+    hit = matches(what, cs, favs)
+    if not hit:
+        sys.exit(f"ui-window: no open window matches {what!r} (ui-window list shows them)")
+    return hit
+
+
+def now(c):
+    """The window as it is after an action."""
+    return next((x for x in clients() if x["address"] == c["address"]), c)
+
+
+def focus(c):
+    hypr("dispatch", f'hl.dsp.focus({{window="address:{c["address"]}"}})')
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        head = open(__file__).read().split("\nimport json")[0].splitlines()[1:]
+        print("\n".join(l[2:] for l in head if l.startswith("#") and not re.match(r"# (tier|undo|before|see)", l)))
+        return 0
+    global DRY
+    DRY = "--dry-run" in argv
+    argv = [a for a in argv if a != "--dry-run"]
+    sub, args = argv[0], argv[1:]
+    favs = favorites()
+    cs = clients()
+    if sub == "list":
+        if "--json" in args:
+            print(json.dumps([{"address": c["address"], "app": app_name(c["class"], favs), "class": c["class"],
+                               "title": c["title"], "workspace": c["workspace"]["name"],
+                               "tabs": len(c.get("grouped") or []), "focused": c.get("focusHistoryID") == 0}
+                              for c in sorted(cs, key=lambda c: c.get("focusHistoryID", 99))], indent=1))
+        else:
+            print("\n".join(show(c, favs) for c in sorted(cs, key=lambda c: c.get("focusHistoryID", 99)))
+                  or "No windows open.")
+        return 0
+    if sub == "workspace" and args:          # for undo: the workspace a window is on now
+        print(one(args[0], cs, favs, "find")[0]["workspace"]["name"])
+        return 0
+    if sub == "focus" and args:
+        c = one(" ".join(args), cs, favs, "focus")[0]
+        focus(c)
+        print(f"focused: {show(now(c), favs)}")
+        return 0
+    if sub == "places":
+        pl = places()
+        want = norm(" ".join(a for a in args if a != "--json"))
+        pl = {a: d for a, d in pl.items() if not want or norm(a) == want}
+        if "--json" in args:
+            print(json.dumps({a: {"places": [p for p, _ in d["places"]], "item": d.get("item_is")} for a, d in pl.items()},
+                             indent=1))
+        else:
+            for a, d in pl.items():
+                print(f"{a}: " + ", ".join(f"{p}" + (f" ({t})" if t != p else "") for p, t in d["places"])
+                      + (("; or " if d["places"] else "") + f"--at {d['item_is']}" if d.get("item_is") else ""))
+        return 0
+    if sub == "open" and args:
+        new = "--new" in args
+        at = None
+        if "--at" in args:
+            i = args.index("--at")
+            at = " ".join(args[i + 1:]) or None
+            args = args[:i]
+        words = [a for a in args if a != "--new"]
+        if not words and at:
+            # `open --at 4ca6154b`, `open --at planner gantt`, `open --at usage`: no app named (the local model leaves it
+            # out, 2026-12-21). "APP PLACE" in --at, else the one app that has that place or takes it as an item
+            parts, pl = at.split(), places()
+            if len(parts) > 1 and norm(parts[0]) in pl:
+                words, at = parts[:1], " ".join(parts[1:])
+            else:
+                a_ = norm(at)
+                owner = [n for n, d in pl.items() if any(norm(x) == a_ or norm(t) == a_ for x, t in d["places"])] or \
+                        [n for n, d in pl.items() if d.get("item") and d.get("item_like")
+                         and re.fullmatch(d["item_like"], at.strip())]
+                if owner:   # an id two apps could take (a task id fits the Assistant's ids too): the first in
+                    words = [owner[0]]   # places.toml, the planner
+        what = " ".join(words)
+        w = norm(what)
+        fav = next(((n, f) for n, f in favs.items() if norm(n) == w), None) \
+            or next(((n, f) for n, f in favs.items() if w in norm(n) or norm(n) in w or w == norm(f[1])), None)
+        if (not fav or at is None) and len(words) > 1:
+            # `open settings usage`: the longest run of first words that names an app, the rest is the place
+            for k in range(len(words) - 1, 0, -1):
+                head = norm(" ".join(words[:k]))
+                f = next(((n, f) for n, f in favs.items() if norm(n) == head), None)
+                if f and head in places():
+                    fav, at = f, " ".join(words[k:])
+                    break
+        if not fav:
+            sys.exit(f"ui-window: no app called {what!r}; the ones it can open: {', '.join(favs)}")
+        name, (cmd, cls, single) = fav
+        if at:
+            d = places().get(norm(name))
+            if not d:
+                sys.exit(f"ui-window: {name} can't open at a place (ui-window places)")
+            a = norm(at)
+            hit = next((p for p, t in d["places"] if norm(p) == a or norm(t) == a), None) \
+                or next((p for p, t in d["places"] if a and (a in norm(t) or a in norm(p))), None)
+            if hit and d.get("open"):
+                argv = [x.replace("{place}", hit) for x in d["open"]]
+            elif d.get("item") and (not d.get("item_like") or re.fullmatch(d["item_like"], at.strip())):
+                argv = [x.replace("{item}", at.strip()) for x in d["item"]]
+            else:
+                sys.exit(f"ui-window: {name} has no place {at!r}; it has: {', '.join(p for p, _ in d['places'])}"
+                         + (f" or --at {d['item_is']}" if d.get("item_is") else ""))
+            if DRY:
+                print("would run: " + " ".join(argv))
+                return 0
+            # a running app gets the place handed over (its window comes forward); else it opens as a tab
+            launch(argv, tab=not any(c["class"] == cls for c in cs))
+            print(f"opening {name} at {hit or at}")
+            return 0
+        running = sorted([c for c in cs if cls and c["class"] == cls], key=lambda c: c.get("focusHistoryID", 99))
+        if running and (not new or single):
+            focus(running[0])
+            print(f"{name} was open: brought it to the front ({running[0]['address']})")
+            return 0
+        # Hyprland starts it (the caller, e.g. the agent service, may have no display): as a tab in the focused
+        # window (hyprtabs, like the + button), or as a window when nothing is focused
+        active = json.loads(hypr("activewindow", "-j") or "{}")
+        lua = cmd.replace("]]", "] ]")
+        if active.get("address"):
+            hypr("eval", f"hl.plugin.hyprtabs.open_in('address:{active['address']}', [[{lua}]])")
+        else:
+            hypr("dispatch", f"hl.dsp.exec_cmd([[{lua}]])")
+        print(f"opening {name}" + (" as a tab in the focused window" if active.get("address") else ""))
+        return 0
+    if sub == "move" and len(args) >= 2 and args[-1].isdigit():
+        c = one(" ".join(args[:-1]), cs, favs, "move")[0]
+        hypr("dispatch", f'hl.dsp.window.move({{workspace="{args[-1]}", follow=false, window="address:{c["address"]}"}})')
+        tabs = len(c.get("grouped") or [])
+        print(f"moved to workspace {args[-1]}: {show(now(c), favs)}"
+              + (f" (with the other {tabs - 1} tab(s) of its tab strip: a tab moves with its strip)" if tabs > 1 else ""))
+        return 0
+    if sub == "close" and args:
+        hit = one(" ".join(args), cs, favs, "close")
+        if len(hit) > 1:
+            print("ui-window: more than one window matches; name one (its 0xADDRESS):\n"
+                  + "\n".join(show(c, favs) for c in hit), file=sys.stderr)
+            return 1
+        hypr("dispatch", f'hl.dsp.window.close({{window="address:{hit[0]["address"]}"}})')
+        print(f"closed: {show(hit[0], favs)}")
+        return 0
+    sys.exit("ui-window: list | focus WHAT | open APP [--new] | move WHAT WORKSPACE | close WHAT  (--help)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

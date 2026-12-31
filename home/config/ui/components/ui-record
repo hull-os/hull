@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ui-record — screen recording toggle (wf-recorder). Prints the file path when stopped.
+#   ui-record [--full | --region | --window]     first call starts, second call stops
+# tier: read
+# touches: screen
+# see: docs/ui-library.md → Components
+# card: media
+P="${XDG_RUNTIME_DIR:-/tmp}/ui-record.pid"; F="${XDG_RUNTIME_DIR:-/tmp}/ui-record.file"
+if [ -f "$P" ] && kill -0 "$(cat "$P")" 2>/dev/null; then
+    kill -INT "$(cat "$P")"; rm -f "$P"; sleep 0.5; cat "$F"; exit
+fi
+dir="$HOME/Videos/Recordings"; mkdir -p "$dir"; out="$dir/$(date +%Y-%m-%d_%H-%M-%S).mp4"
+case "${1:---full}" in
+    --region) g=$(slurp -d) || exit 1; set -- -g "$g" ;;
+    --window) g=$(hyprctl activewindow -j | jq -r '"\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"'); set -- -g "$g" ;;
+    *) set -- ;;
+esac
+setsid wf-recorder "$@" -f "$out" >/dev/null 2>&1 & echo $! > "$P"; echo "$out" > "$F"
+echo "recording → $out (run ui-record again to stop)" >&2

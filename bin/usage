@@ -1,0 +1,1500 @@
+#!/usr/bin/env python3
+"""usage — what every model and account has left now: the orchestration ledger's readings (docs/orchestration.md).
+
+  usage now [--json]        each surface (a local model, each Groq / Gemini model, each Claude account in the CLI and
+                            the desktop apps): its windows (minute, day, 5-hour, week), how much is used, when each
+                            resets, whether it can take work now (else when), and how old the reading is
+
+Surfaces and where their readings come from (read only; each source stays where its writer keeps it):
+- local            Ollama on this machine: no allowance, always there
+- groq:/gemini:    ~/.local/state/agent/cloud-usage.json (the agent service: provider headers; Gemini counted per
+                   Pacific day, its limit learned from a 429)
+- claude:cli:ACC   ~/.local/state/claude-usage/*.json (claude-statusline: the CLI's status line, or a "hit your
+                   limit" screen read by claude-session)
+- claude:desktop:NAME  the desktop apps' plan-usage histories (each account's desktop folder in accounts.toml): % of the 5-hour and weekly windows, sampled every few minutes; their reset times are not
+                   in the samples, so they are estimated from when the percentage last dropped (marked ~)
+A surface is out while any window is at 100 % (or resting after a 429) and back at that window's reset; a window
+whose reset has passed since the reading counts as empty. A CLI login and a desktop app on the same account (CLI_ORGS:
+each account's `org` in accounts.toml) share one allowance, so both show that account's newest reading.
+
+  usage spent [--task ID] [--since DAYS] [--json]   what work cost: spend records summed by task, kind and surface
+  usage spent --by outcome              coding jobs per model and size: accepted, discarded (and why), handed on, interrupted
+                            (--task: that planner task's runs, an id or its first 8+ characters)
+  usage estimate TASK TOKENS [--by WHO]   a task's expected tokens (200k, 1.5M; the latest counts); `planner add/edit
+                            --tokens` writes it, `planner show` prints it beside the tokens used
+  usage predict TASK [--json]   a planner task's expected tokens (a range, and what it's based on) and the share of
+                            each surface's windows it would take against what's left there now
+  usage pick [TASK] [--kind chat|read|chore|code] [--private] [--unattended] [--to PIN] [--avoid SURFACE]... [--tokens N] [--json]
+                            the model for a piece of work: who can (the kind; a pin: --to or the task's assignee, e.g.
+                            claude, claude:desktop:NAME, opencode:gemini-3.8-flash), who may (--private: this machine
+                            only), who has room for the prediction × 1.5, then the cheapest (local < free cloud <
+                            Claude; among Claude accounts the most week left per hour to its reset, CLI before
+                            desktop). --avoid: not that surface (handoff's retry after it failed or stalled there).
+                            --unattended (handoff's runner): no desktop app, which waits for someone to click; a pin to
+                            one (claude:desktop:NAME) goes to that account's CLI, else any CLI of that vendor.
+                            With none, when the first one will (exit 1). Every surface's verdict is listed
+  usage capacity [--tasks FILE|-]   JSON for the planner's scheduler: each model's windows (% left, next reset,
+                            period) and, for every open task assigned to a model, the % of each window it would take on
+                            each surface that can do it (best first); the scheduler moves a task that doesn't fit to
+                            after the reset that makes room (docs/orchestration.md → 6)
+  usage learn [--json]      learn again what 1 % of each Claude account's 5-hour and weekly window is in tokens (the
+                            desktop apps' plan readings paired with the transcripts' replies; cached in rates.json,
+                            relearned every 6 hours on its own)
+  usage hook                a Claude Code Stop/SessionEnd hook (home/claude/settings.json): reads the hook's JSON on
+                            stdin, adds the session's new replies (tokens per message, once each) to the spend log,
+                            per planner task the session worked on
+  usage infer [--apply] [--json]   Claude sessions whose spend has no task: the task named by "Planner: ID" in the commits made
+                            while the session ran (exactly one: that task; none or several: unknown, never a guess);
+                            --apply writes a link record each (the spend records are never rewritten)
+  usage scan TRANSCRIPT…    the same for transcripts already on disk (a back-fill; each is read only once)
+  usage live [--minutes N] [--json]   the Claude sessions working a planner task now (their transcripts written in
+                            the last N minutes, default 30): the task, the account and where it runs (the thread, the
+                            desktop app, Claude Code), the model, its state (working: mid-turn; waiting: its turn
+                            ended; idle) and its latest steps as lines (a command, a file read or edited, what it
+                            said). The planner shows them on the task's row
+
+Spend records (~/.local/state/usage/spend.jsonl, one JSON line per run; the agent's ledger.py writes them too):
+kind (chat, code, claude), surface, model, in / out / cached tokens, requests, seconds, task, ref (conversation, job,
+session), outcome. A Claude session's tokens go to the planner task it last named in a command (planner start / note /
+progress / build / done, sysbuild --task, a commit's "Planner:" line); `planner done` ends that task's share.
+tier: do
+tier read: now, spent, predict, learn, pick, capacity, live
+see: docs/orchestration.md → 1. One ledger
+card now, pick, -: usage
+card spent: chart
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts (~/.config/hull/accounts.toml): none are written in this file
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state")
+REFUSED = {401: "key not accepted", 402: "credits or billing", 403: "no access"}
+REFUSED_H = 6
+CLOUD = STATE / "agent" / "cloud-usage.json"
+CLI = STATE / "claude-usage"
+SPEND = Path(os.environ.get("USAGE_SPEND") or STATE / "usage" / "spend.jsonl")
+REGISTRY = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "sessions"   # the hooks' record of each live session
+SESSIONS = STATE / "usage" / "claude"      # per Claude session: how far its transcripts are read, its current task
+DESKTOPS = {a.name: a.desktop for a in acct.ACCOUNTS if a.desktop}
+CLI_CONFS = {a.key: a.conf for a in acct.ACCOUNTS}   # claude-session's logins (docs/claude.md → Accounts)
+FULL = 100            # a window at this % is spent
+STALE_H = 6           # a Claude account's "ready" reading older than this many hours is shown as old
+WEEK, FIVE_H = dt.timedelta(days=7), dt.timedelta(hours=5)
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def ms(t: dt.datetime) -> int:
+    return round(t.timestamp() * 1000)
+
+
+def at(v) -> dt.datetime | None:
+    """ms since epoch, or an ISO string → aware datetime."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return dt.datetime.fromtimestamp(v / 1000, dt.timezone.utc)
+    try:
+        t = dt.datetime.fromisoformat(str(v))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def window(name, used_pct, resets, estimated=False, unit="%", used=None, total=None):
+    return {"window": name, "used_pct": None if used_pct is None else round(float(used_pct), 1),
+            "resets": resets.isoformat() if resets else None, "estimated": estimated,
+            **({"used": used, "total": total, "unit": unit} if total is not None else {})}
+
+
+def surface(name, kind, windows, reading_at, source, now, account=None, org=None, note=None):
+    """A surface with its availability worked out: out while a window is spent (until that window's reset)."""
+    # a window whose reset has passed since the reading starts again from nothing (as far as we know)
+    windows = [w | {"used_pct": 0.0, "reset_passed": True}
+               if w["used_pct"] is not None and w.get("resets") and at(w["resets"]) <= now else w for w in windows]
+    spent = [w for w in windows if w["used_pct"] is not None and w["used_pct"] >= FULL]
+    resets = [at(w["resets"]) for w in spent]
+    until = max((r for r in resets if r), default=None) if spent else None
+    if until and until <= now:   # its reset has passed since the reading: back, as far as we know
+        spent, until = [], None
+    age_h = (now - reading_at).total_seconds() / 3600 if reading_at else None
+    return {"surface": name, "kind": kind, "account": account, "org": org, "windows": windows,
+            "available": not spent, "until": until.isoformat() if until else None,
+            "reading_at": reading_at.isoformat() if reading_at else None,
+            # only a Claude reading that says "ready" goes old: other sessions may have used the account since. The free
+            # cloud counts move only when the agent uses them, and "out until X" holds until X
+            "stale": kind == "claude" and not spent and age_h is not None and age_h > STALE_H, "source": source, **({"note": note} if note else {})}
+
+
+# ---- sources ----
+
+def cloud(now: dt.datetime, path: Path = CLOUD):
+    """The agent's free cloud models: provider limits (Groq), or today's count with a learned limit (Gemini)."""
+    data = read_json(path) or {}
+    out = []
+    for name, m in sorted((data.get("models") or {}).items()):
+        lim, q, last = m.get("limits") or {}, m.get("quota_day"), m.get("last") or {}
+        windows = []
+        if lim.get("requests_per_day"):
+            full_at = at(lim.get("requests_full_at"))
+            left = lim["requests_per_day"] if full_at and full_at <= now else lim.get("requests_left")
+            used = lim["requests_per_day"] - (left or 0)
+            windows.append(window("day", 100 * used / lim["requests_per_day"], full_at, used=used,
+                                  total=lim["requests_per_day"], unit="requests"))
+        elif q:
+            full_at = at(q.get("full_at"))
+            used = q["requests"] if full_at and full_at > now else 0
+            windows.append(window("day", None, full_at, used=used, total=None) | {"used": used, "unit": "requests"})
+        if lim.get("tokens_per_minute"):
+            full_at = at(lim.get("tokens_full_at"))
+            left = lim["tokens_per_minute"] if not full_at or full_at <= now else lim.get("tokens_left")
+            used = lim["tokens_per_minute"] - (left or 0)
+            windows.append(window("minute", 100 * used / lim["tokens_per_minute"], full_at, used=used,
+                                  total=lim["tokens_per_minute"], unit="tokens"))
+        note = None if lim.get("requests_per_day") or not q else "daily limit not known yet (learned at the first 429)"
+        # the provider refused the key (402 credits gone, 401/403 no access): out for REFUSED_H, then tried again; any
+        # later success overwrites "last" and clears it. A refusal has no reset time, so this is a rest, not a window
+        if last.get("status") in REFUSED and last.get("at"):
+            back = at(last["at"]) + dt.timedelta(hours=REFUSED_H)
+            windows.append(window("refused", 100.0, back))
+            note = f"refused (HTTP {last['status']}: {REFUSED[last['status']]}); tried again {back.astimezone():%a %H:%M}"
+        out.append(surface(name, "free cloud", windows, at(last.get("at") or lim.get("at")), str(path), now, note=note))
+    return out
+
+
+def cli(now: dt.datetime, folder: Path = CLI, confs: dict | None = None):
+    """Claude CLI accounts: the status line's readings, or a limit message read off the thread's screen; a signed-in
+    login with neither is listed too (no reading yet), so it can be picked and pinned."""
+    out, seen = [], set()
+    for f in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        r = read_json(f) or {}
+        acc = r.get("account") or (f.stem.removeprefix("cli-") if f.stem.startswith("cli-") else None)
+        windows = [window({"five_hour": "5-hour", "seven_day": "week"}[k], r[k].get("used_percentage"), at(r[k].get("resets_at")))
+                   for k in ("five_hour", "seven_day") if isinstance(r.get(k), dict)]
+        seen.add(acc)
+        out.append(surface(f"claude:cli:{acc or (r.get('org') or f.stem)[:8]}", "claude", windows, at(r.get("updated")),
+                           str(f), now, account=acc, org=r.get("org") or CLI_ORGS.get(acc or ""),
+                           note="from its limit message" if r.get("from") == "limit message" else None))
+    for acc, conf in (CLI_CONFS if confs is None else confs).items():
+        if acc not in seen and (conf / ".credentials.json").exists():
+            out.append(surface(f"claude:cli:{acc}", "claude", [], None, str(conf), now, account=acc,
+                               org=CLI_ORGS.get(acc), note="signed in, no reading yet"))
+    return out
+
+
+def share_pools(surfaces):
+    """A CLI login and a desktop app signed in to the same account spend one allowance: each takes the newest reading
+    of that account (the other's, when it is newer)."""
+    by_org = defaultdict(list)
+    for s in surfaces:
+        if s["kind"] == "claude" and s.get("org"):
+            by_org[s["org"]].append(s)
+    for group in by_org.values():
+        read = [s for s in group if s["reading_at"]]
+        if len(group) < 2 or not read:
+            continue
+        newest = max(read, key=lambda s: s["reading_at"])
+        for s in group:
+            if s is not newest and (not s["reading_at"] or s["reading_at"] < newest["reading_at"]):
+                s.update({k: newest[k] for k in ("windows", "available", "until", "reading_at", "stale")},
+                         note=f"same account as {newest['surface']}: its newer reading")
+    return surfaces
+
+
+def last_reset(samples, key, period, drop=10):
+    """When the window last reset, from the samples: the last time its % fell by `drop` points or more. The next
+    reset is that plus whole periods (the weekly window is fixed; the 5-hour one starts at first use after a reset,
+    so for it the last rise from ~0 is the start)."""
+    prev, start = None, None
+    for s in samples:
+        v = (s.get("u") or {}).get(key)
+        if v is None:
+            continue
+        if prev is not None and (prev - v >= drop or (key == "fh" and prev <= 1 < v)):
+            start = at(s["t"])
+        prev = v
+    return start
+
+
+def desktop(now: dt.datetime, apps: dict = DESKTOPS):
+    """Claude desktop accounts: each app's latest sample of its current account (5-hour and weekly %), reset times
+    estimated from the history."""
+    out = []
+    for name, folder in apps.items():
+        hist = read_json(folder / "plan-usage-history.json") or {}
+        samples = sorted(hist.get("samples") or [], key=lambda s: s.get("t", 0))
+        if not samples:
+            continue
+        org = samples[-1].get("org")
+        mine = [s for s in samples if s.get("org") == org]
+        last = mine[-1]
+        windows = []
+        for key, wname, period in (("fh", "5-hour", FIVE_H), ("sd", "week", WEEK)):
+            v = (last.get("u") or {}).get(key)
+            if v is None:
+                continue
+            start = last_reset(mine, key, period)
+            resets = None
+            if start:
+                resets = start + period
+                while key == "sd" and resets <= at(last["t"]):
+                    resets += period
+            windows.append(window(wname, v, resets, estimated=True))
+        out.append(surface(f"claude:desktop:{name}", "claude", windows, at(last["t"]), str(folder / "plan-usage-history.json"),
+                           now, account=name, org=org))
+    return out
+
+
+def readings(now: dt.datetime | None = None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    local = surface("local", "local", [], None, "Ollama on this machine", now, note="no allowance: always there (slow, weak)")
+    return [local, *cloud(now), *share_pools([*cli(now), *desktop(now)])]
+
+
+# ---- spend records ----
+
+def append(rec, path: Path | None = None):
+    path = path or SPEND
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def records(path: Path | None = None):
+    """Every run, with later news (link records: the task it was for, how it ended) applied."""
+    path = path or SPEND
+    runs, news, leads = [], {}, {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for l in lines:
+        try:
+            r = json.loads(l)
+        except ValueError:
+            continue
+        if r.get("kind") in ("estimate", "handoff"):
+            continue
+        if r.get("kind") == "link" and r.get("lead"):
+            leads[r.get("ref")] = r.get("task")
+        elif r.get("kind") == "link":
+            news.setdefault(r.get("ref"), {}).update({k: r[k] for k in ("task", "outcome", "reason") if r.get(k)})
+        else:
+            runs.append(r)
+    orgs = names = None
+    for r in runs:
+        if r.get("surface") == "claude:desktop":     # back-filled: the session's org says which account
+            if orgs is None:
+                orgs, names = session_orgs(), desktop_orgs()
+            org = orgs.get(r.get("ref"))
+            if org:
+                r["surface"], r["org"] = f"claude:desktop:{names.get(org) or org[:8]}", org
+        if r.get("lead") and not r.get("task") and leads.get(r.get("ref")):
+            r["task"] = leads[r["ref"]]
+        n = news.get(r.get("ref")) or {}
+        if n.get("task") and not r.get("task"):
+            r["task"] = n["task"]
+        if n.get("outcome"):
+            r["outcome"] = n["outcome"]
+        if n.get("reason"):
+            r["reason"] = n["reason"]
+    return runs
+
+
+def estimate_of(task, path=None):
+    """The latest token estimate for a task ({tokens, by, at}), or None."""
+    path = path or SPEND
+    best = None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for l in lines:
+        if '"estimate"' not in l:
+            continue
+        try:
+            r = json.loads(l)
+        except ValueError:
+            continue
+        if r.get("kind") == "estimate" and same_task(r.get("task"), task):
+            best = r
+    return best
+
+
+def link_record(ref, task):
+    return {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "kind": "link", "ref": ref, "task": task, "inferred": "commits"}
+
+
+def amount(text):
+    """200k, 1.5M, 30000 → tokens."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", str(text))
+    if not m:
+        raise ValueError(f"tokens are like 200k, 1.5M or 30000, not {text!r}")
+    return round(float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6}[m.group(2).lower()])
+
+
+def same_task(a, b):
+    """Ids match when one starts with the other (records may hold an 8-character prefix)."""
+    a, b = (a or "").lower(), (b or "").lower()
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def tokens(r):
+    return int(r.get("in") or 0) + int(r.get("out") or 0)
+
+
+def spent(task=None, since_days=None, path=None, now=None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    out = []
+    for r in records(path):
+        if task and not same_task(r.get("task"), task):
+            continue
+        if since_days and (at(r.get("at")) or now) < now - dt.timedelta(days=since_days):
+            continue
+        out.append(r)
+    return out
+
+
+def summary(runs):
+    """Totals: all, and per task / kind / surface."""
+    def tot():
+        return {"in": 0, "out": 0, "cached": 0, "requests": 0, "seconds": 0.0, "runs": 0}
+    total, by = tot(), {"task": defaultdict(tot), "kind": defaultdict(tot), "surface": defaultdict(tot)}
+    for r in runs:
+        for t in (total, by["task"][r.get("task") or "-"], by["kind"][r.get("kind") or "?"], by["surface"][r.get("surface") or "?"]):
+            t["in"] += int(r.get("in") or 0)
+            t["out"] += int(r.get("out") or 0)
+            t["cached"] += int(r.get("cached") or 0)
+            t["requests"] += int(r.get("requests") or 0)
+            t["seconds"] += float(r.get("seconds") or 0)
+            t["runs"] += 1
+    return {"total": total, **{k: dict(v) for k, v in by.items()}}
+
+
+SIZES = ((20_000, "≤20k"), (60_000, "20–60k"), (150_000, "60–150k"), (float("inf"), ">150k"))   # a job's tokens → its size bucket
+
+
+def size_bucket(n):
+    return next(name for top, name in SIZES if n <= top)
+
+
+def outcomes(runs):
+    """Coding jobs by model and size bucket: how each ended. A job is one `ref` (its records summed); discarded is split
+    by the owner's reason, since "changed my mind" says nothing about the model → {(model, bucket): counts}."""
+    jobs = {}
+    for r in runs:
+        if r.get("kind") == "code" and r.get("ref"):
+            j = jobs.setdefault(r["ref"], {"model": r.get("surface") or r.get("model") or "?", "tokens": 0, "outcome": None, "reason": None})
+            j["tokens"] += tokens(r)
+            j["outcome"], j["reason"] = r.get("outcome") or j["outcome"], r.get("reason") or j["reason"]
+    out = {}
+    for j in jobs.values():
+        c = out.setdefault((j["model"], size_bucket(j["tokens"])), defaultdict(int))
+        key = {"accepted": "accepted", "handed on": "handed", "interrupted": "interrupted", "waiting": "waiting"}.get(j["outcome"])
+        if j["outcome"] == "discarded":
+            key = "discarded (mind)" if j["reason"] == "mind" else "discarded" if j["reason"] else "discarded (no reason)"
+        c[key or j["outcome"] or "?"] += 1
+        c["jobs"] += 1
+    return out
+
+
+def short(n):
+    n = int(n)
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+# ---- Claude Code sessions (the hook) ----
+
+# a command naming the task it works on: planner VERB ID, sysbuild --task ID, a commit message's "Planner: ID"
+TASK_REF = re.compile(r"\bplanner\s+(start|note|progress|build|done|edit|pause|resume|record-build)\s+([0-9a-f]{8}[0-9a-f-]*)"
+                      r"|--task[ =]([0-9a-f]{8}[0-9a-f-]*)|\bPlanner:\s*([0-9a-f]{8}[0-9a-f-]*)", re.I)
+
+
+def task_moves(command):
+    """[(task or None)…] in the order the command names them; `planner done ID` ends that task (None)."""
+    out = []
+    for m in TASK_REF.finditer(command or ""):
+        verb, pid = m.group(1), m.group(2) or m.group(3) or m.group(4)
+        out.append(None if (verb or "").lower() == "done" else pid.lower())
+    return out
+
+
+def desktop_orgs(apps: dict = DESKTOPS):
+    """org id → desktop app name: each app's current account (its latest sample; a history also holds samples of an
+    account the app was signed in to before)."""
+    out = {}
+    for name, folder in apps.items():
+        smp = sorted((read_json(folder / "plan-usage-history.json") or {}).get("samples") or [], key=lambda x: x.get("t", 0))
+        if smp and smp[-1].get("org"):
+            out[smp[-1]["org"]] = name
+    return out
+
+
+def session_orgs(apps: dict = DESKTOPS):
+    """Claude Code session id → the organisation its desktop app ran it under (claude-code-sessions/<acct>/<org>/)."""
+    out = {}
+    for folder in apps.values():
+        for f in (folder / "claude-code-sessions").glob("*/*/local_*.json"):
+            d = read_json(f) or {}
+            if d.get("cliSessionId"):
+                out[d["cliSessionId"]] = f.parent.name
+    return out
+
+
+def session_surface(entrypoint, env=os.environ):
+    """Which surface a Claude Code session spends: the desktop app's account, or the CLI login."""
+    if entrypoint == "claude-desktop":
+        org = env.get("CLAUDE_CODE_ORGANIZATION_UUID")
+        name = desktop_orgs().get(org) if org else None
+        return f"claude:desktop:{name or org[:8]}" if org else "claude:desktop"   # a back-fill doesn't know the org
+    acc = env.get("CLAUDE_ACCOUNT")
+    if not acc:
+        conf = Path(env.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").name
+        acc = acct.key_for_conf(conf)
+    return f"claude:cli:{acc}"
+
+
+def read_session(transcript: Path, state: dict, env=os.environ):
+    """New replies in a session's transcript (and its subagents') since the last read → spend records, one per task
+    the tokens went to. Updates state (byte offsets, current task, last message id)."""
+    files = [transcript, *sorted((transcript.parent / transcript.stem / "subagents").glob("*.jsonl"))]
+    first = None
+    seen = set(state.get("seen") or [])
+    parts, order, entry = {}, [], state.get("entrypoint")
+    for f in files:
+        key = str(f)
+        start = (state.setdefault("offsets", {})).get(key, 0)
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(start)
+                data = fh.read()
+        except OSError:
+            continue
+        end = data.rfind(b"\n") + 1          # a line still being written waits for the next run
+        state["offsets"][key] = start + end
+        for raw in data[:end].splitlines():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            entry = entry or d.get("entrypoint")
+            m = d.get("message") if d.get("type") == "assistant" else None
+            if not isinstance(m, dict):
+                continue
+            u, mid = m.get("usage") or {}, m.get("id")
+            if u and mid and mid not in seen:     # one reply comes as several lines, each with the reply's usage
+                seen.add(mid)
+                # before the session first names a task: "lead" tokens, given to the first task it names
+                task = state.get("task") or (None if state.get("named") else LEAD)
+                if task == LEAD and not state.get("lead_start"):
+                    state["lead_start"] = d.get("timestamp")
+                p = parts.get(task)
+                if p is None:
+                    p = parts[task] = {"in": 0, "out": 0, "cached": 0, "requests": 0, "models": defaultdict(int),
+                                       "first": d.get("timestamp"), "last": d.get("timestamp")}
+                    order.append(task)
+                p["in"] += int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                p["out"] += int(u.get("output_tokens") or 0)
+                p["cached"] += int(u.get("cache_read_input_tokens") or 0)
+                p["requests"] += 1
+                p["models"][m.get("model") or "?"] += 1
+                p["last"] = d.get("timestamp") or p["last"]
+            for c in m.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use":
+                    for t in task_moves(str((c.get("input") or {}).get("command") or "")):
+                        state["task"] = t
+                        if t and not state.get("named"):
+                            state["named"] = True
+                            start, named_at = at(state.get("lead_start")), at(d.get("timestamp"))
+                            # a session that worked hours before naming a task did other things first: those stay
+                            # without a task
+                            if not start or not named_at or named_at - start <= LEAD_MAX:
+                                first = t
+    state["seen"] = list(seen)[-500:]
+    state["entrypoint"] = entry
+    surface_name = session_surface(entry, env)
+    out = []
+    for task in order:
+        p = parts[task]
+        a, b = at(p["first"]), at(p["last"])
+        out.append({"at": (b or dt.datetime.now(dt.timezone.utc)).isoformat(timespec="seconds"), "kind": "claude",
+                    "surface": surface_name, "model": max(p["models"], key=p["models"].get), "in": p["in"],
+                    "out": p["out"], "cached": p["cached"], "requests": p["requests"],
+                    "seconds": round((b - a).total_seconds(), 1) if a and b else None,
+                    "task": first if task == LEAD else task, **({"lead": True} if task == LEAD and not first else {}),
+                    "ref": state.get("session"), "outcome": "done"})
+    if first and state.get("had_lead"):    # earlier runs' lead tokens are this task's too
+        out.append({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "kind": "link",
+                    "ref": state.get("session"), "task": first, "lead": True})
+    if any(r.get("lead") for r in out):
+        state["had_lead"] = True
+    return out
+
+
+LEAD = "\0lead"   # the part of a session before it names any task
+LEAD_MAX = dt.timedelta(hours=2)   # …given to the first task named only if that comes within this of the start
+
+
+def record_session(session, transcript, env=os.environ, folder: Path | None = None, path: Path | None = None):
+    folder = folder or SESSIONS
+    folder.mkdir(parents=True, exist_ok=True)
+    sf = folder / f"{session}.json"
+    state = read_json(sf) or {"session": session}
+    state["session"] = session
+    if not state.get("task") and not state.get("named"):     # the registry knows the task when a hand-off or message set it
+        t = (read_json(REGISTRY / f"{session}.json") or {}).get("task")
+        if t:
+            state["task"], state["named"] = str(t).lower(), True
+    recs = read_session(Path(transcript), state, env)
+    for r in recs:
+        append(r, path)
+    tmp = sf.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(sf)
+    return recs
+
+
+# ---- sessions that never named a task: what they committed says (docs/orchestration.md → Data for Free-or-Claude) ----
+
+TRAILER = re.compile(r"^Planner:\s*([0-9a-f]{8}[0-9a-f-]*)", re.I | re.M)
+INFER_SLACK = dt.timedelta(minutes=30)   # a commit a little after the last reply is still the session's (it ran it, then ended)
+
+
+def transcript_of(session, roots=None):
+    for root in roots if roots is not None else PROJECTS:
+        for f in root.glob(f"*/{session}.jsonl"):
+            return f
+    return None
+
+
+def session_span(transcript):
+    """(cwd, first reply time, last reply time) of a transcript, or None."""
+    cwd, first, last = None, None, None
+    try:
+        with open(transcript, "rb") as fh:
+            for raw in fh:
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                cwd = cwd or d.get("cwd")
+                t = at(d.get("timestamp"))
+                if t:
+                    first, last = first or t, t
+    except OSError:
+        return None
+    return (cwd, first, last) if cwd and first else None
+
+
+def commit_tasks(cwd, first, last, git=None):
+    """The planner ids named by "Planner: ID" lines in commits made in cwd's repo while the session ran."""
+    def run(args, cwd):
+        try:
+            return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):     # the folder is gone (a moved repo) or git hangs
+            return ""
+    git = git or run
+    out = git(["log", f"--since={first.isoformat()}", f"--until={(last + INFER_SLACK).isoformat()}", "--format=%B%x00"], cwd)
+    return sorted({m.lower() for body in out.split("\0") for m in TRAILER.findall(body)})
+
+
+def infer(runs=None, roots=None, git=None):
+    """[(session, task or None, why)] for each Claude session whose spend has no task. One task named in the commits
+    made while it ran → that task; none or several → None (never a guess)."""
+    runs = runs if runs is not None else records()
+    tied = {r.get("ref") for r in runs if r.get("task")}
+    seen, out = set(), []
+    for r in runs:
+        ref = r.get("ref")
+        if r.get("kind") != "claude" or r.get("task") or not ref or ref in tied or ref in seen:
+            continue
+        seen.add(ref)
+        tr = transcript_of(ref, roots)
+        span = session_span(tr) if tr else None
+        if not span:
+            out.append((ref, None, "no transcript"))
+            continue
+        ids = commit_tasks(span[0], span[1], span[2], git)
+        out.append((ref, ids[0] if len(ids) == 1 else None, f"{len(ids)} tasks in its commits" if len(ids) != 1 else "its commits say so"))
+    return out
+
+
+# ---- plan % in tokens (part 2) ----
+
+# the CLI logins' organisations (each account's `org` in accounts.toml)
+CLI_ORGS = {a.key: a.org for a in acct.ACCOUNTS if a.org}
+PROJECTS = [a.conf / "projects" for a in acct.ACCOUNTS]
+RATES = STATE / "usage" / "rates.json"
+RATES_H = 6                    # learn again when the learned rates are older than this
+MIN_DAY_PCT = {"5-hour": 10, "week": 3}   # a day counts when its % moved at least this much (less is rounding noise)
+# cost per 1 % when an account has too few days to learn from: on the low side (2026-12: ~170k and ~1.0M), so a
+# prediction errs towards "doesn't fit"
+DEFAULT_PER_PCT = {"5-hour": 100_000, "week": 600_000}
+
+
+def cost(tokens_in, tokens_out, cached):
+    """Price-weighted tokens (the API's ratios: output 5×, cache reads ⅒): the plan's % follows this far more steadily
+    day to day than plain tokens do (2026-12: 154k–190k per 1 % of 5 hours, against 17k–43k plain)."""
+    return int(tokens_in or 0) + 5 * int(tokens_out or 0) + int(cached or 0) / 10
+
+
+def replies_by_org(projects=None, orgs=None):
+    """{org: [(ms, cost)]}: every reply in the Claude Code transcripts on disk, once each, under the organisation that
+    paid for it (desktop sessions: the app's record of them; CLI sessions: the login's)."""
+    orgs = session_orgs() if orgs is None else orgs
+    out, seen = {}, set()
+    for root in projects or PROJECTS:
+        login = acct.key_for_conf(root.parent.name)
+        for f in [*root.glob("*/*.jsonl"), *root.glob("*/*/subagents/*.jsonl")]:
+            sid = f.parent.parent.name if f.parent.name == "subagents" else f.stem
+            try:
+                fh = open(f, encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with fh:
+                for raw in fh:
+                    if '"usage"' not in raw:
+                        continue
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    m = d.get("message") if d.get("type") == "assistant" else None
+                    if not isinstance(m, dict) or not m.get("usage") or not m.get("id") or m["id"] in seen:
+                        continue
+                    seen.add(m["id"])
+                    org = orgs.get(sid) or (CLI_ORGS.get(login) if d.get("entrypoint") == "cli" else None)
+                    t = at(d.get("timestamp"))
+                    if org and t:
+                        u = m["usage"]
+                        out.setdefault(org, []).append((ms(t), cost(int(u.get("input_tokens") or 0) + int(
+                            u.get("cache_creation_input_tokens") or 0), u.get("output_tokens"), u.get("cache_read_input_tokens"))))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def samples_by_org(apps: dict = DESKTOPS):
+    """{org: [(ms, {fh, sd})]} from both desktop apps' histories."""
+    out = {}
+    for folder in apps.values():
+        for smp in (read_json(folder / "plan-usage-history.json") or {}).get("samples") or []:
+            if smp.get("org") and smp.get("t"):
+                out.setdefault(smp["org"], {})[smp["t"]] = smp.get("u") or {}
+    return {k: sorted(v.items()) for k, v in out.items()}
+
+
+def median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def quantile(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, max(0, round(q * (len(xs) - 1))))] if xs else None
+
+
+def learn(samples=None, replies=None):
+    """Cost per 1 % of each window, per organisation: the plan readings paired with the replies between two
+    readings, summed per day (a day's % has to move enough to say anything), the median of the days."""
+    samples = samples_by_org() if samples is None else samples
+    replies = replies_by_org() if replies is None else replies
+    out = {}
+    for org, ss in samples.items():
+        rs = replies.get(org) or []
+        times = [t for t, _ in rs]
+        for key, wname in (("fh", "5-hour"), ("sd", "week")):
+            days = {}
+            for (t1, u1), (t2, u2) in zip(ss, ss[1:]):
+                a, b = u1.get(key), u2.get(key)
+                if a is None or b is None or b < a or t2 - t1 > 3600_000:   # a reset, or a gap: not a pair
+                    continue
+                i, j = bisect.bisect_right(times, t1), bisect.bisect_right(times, t2)
+                day = dt.datetime.fromtimestamp(t1 / 1000).strftime("%Y-%m-%d")
+                d = days.setdefault(day, [0, 0.0])
+                d[0] += b - a
+                d[1] += sum(c for _, c in rs[i:j])
+            per_day = [c / p for p, c in days.values() if p >= MIN_DAY_PCT[wname] and c > 0]
+            if per_day:
+                out.setdefault(org, {})[wname] = {"per_pct": round(median(per_day)), "days": len(per_day),
+                                                  "low": round(min(per_day)), "high": round(max(per_day))}
+    return out
+
+
+def rates(now=None, fresh=False, path: Path | None = None):
+    """The learned rates, learned again when older than RATES_H (it reads every transcript: a few seconds)."""
+    path = path or RATES
+    now = now or dt.datetime.now(dt.timezone.utc)
+    got = read_json(path) or {}
+    if not fresh and got.get("at") and (now - at(got["at"])).total_seconds() < RATES_H * 3600:
+        return got.get("orgs") or {}
+    orgs = learn()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"at": now.isoformat(), "orgs": orgs}, indent=1))
+    tmp.replace(path)
+    return orgs
+
+
+def per_pct(org, wname, learned):
+    r = (learned.get(org) or {}).get(wname) if org else None
+    return (r["per_pct"], True) if r else (DEFAULT_PER_PCT[wname], False)
+
+
+# ---- predicting a task's tokens (part 3) ----
+
+MIN_GROUP = 3            # finished tasks needed before a group's rate is used
+DEFAULT_PER_HOUR = 30_000   # tokens per hour of a task's length, before any task has finished with its tokens known
+DEFAULT_COST_PER_TOKEN = 8  # price-weighted cost per plain token (Claude sessions read a lot from cache)
+
+
+def used_by_task(runs):
+    out = {}
+    for r in runs:
+        if r.get("task"):
+            u = out.setdefault(r["task"][:8], {"in": 0, "out": 0, "cached": 0, "requests": 0, "cost": 0.0, "runs": 0})
+            u["in"] += int(r.get("in") or 0)
+            u["out"] += int(r.get("out") or 0)
+            u["cached"] += int(r.get("cached") or 0)
+            u["requests"] += int(r.get("requests") or 0)
+            u["cost"] += cost(r.get("in"), r.get("out"), r.get("cached"))
+            u["runs"] += 1
+    return out
+
+
+def predict(task, tasks, runs, estimates=None):
+    """A task's expected tokens: {tokens, low, high, cost, requests, basis}. In order of trust: an estimate on it
+    (corrected by how its author's estimates turned out); else finished tasks like it (same parent, else same project,
+    else all) per hour of length; else a default rate. Every finished task with its tokens known feeds it."""
+    estimates = estimates or {}
+    used = used_by_task(runs)
+    by_id = {t["id"]: t for t in tasks}
+    hours = (task.get("durationMin") or 0) / 60
+
+    def top(t):
+        while t.get("parentId") in by_id:
+            t = by_id[t["parentId"]]
+        return t["id"]
+
+    done = [t for t in tasks if t.get("done") and t["id"] != task["id"] and (used.get(t["id"][:8]) or {}).get("in", 0)
+            + (used.get(t["id"][:8]) or {}).get("out", 0) > 0]
+    groups = [("same parent", [t for t in done if task.get("parentId") and t.get("parentId") == task["parentId"]]),
+              ("same project", [t for t in done if top(t) == top(task)]),
+              ("all", done)]
+    tok = lambda t: used[t["id"][:8]]["in"] + used[t["id"][:8]]["out"]
+    basis, group, mid, low, high = None, [], None, None, None
+    for name, g in groups:
+        timed = [t for t in g if t.get("durationMin")]
+        if hours and len(timed) >= MIN_GROUP:
+            per_h = [tok(t) / (t["durationMin"] / 60) for t in timed]
+            mid, low, high = (q * hours for q in (median(per_h), quantile(per_h, 0.25), quantile(per_h, 0.75)))
+            group, basis = timed, f"{len(timed)} finished tasks ({name}) per hour of length"
+            break
+        if not hours and len(g) >= MIN_GROUP:
+            sizes = [tok(t) for t in g]
+            mid, low, high = median(sizes), quantile(sizes, 0.25), quantile(sizes, 0.75)
+            group, basis = g, f"{len(g)} finished tasks ({name}), no length on this one"
+            break
+    if mid is None:
+        h = hours or 2
+        mid, low, high = DEFAULT_PER_HOUR * h, DEFAULT_PER_HOUR * h / 3, DEFAULT_PER_HOUR * h * 3
+        basis = f"default {short(DEFAULT_PER_HOUR)} per hour of length" + ("" if hours else " (no length: 2h assumed)")
+    est = estimates.get(task["id"][:8])
+    if est:
+        # how this author's estimates came out on finished tasks: used ÷ estimate
+        ratios = [tok(t) / estimates[t["id"][:8]]["tokens"] for t in done
+                  if (estimates.get(t["id"][:8]) or {}).get("by") == est.get("by") and estimates[t["id"][:8]]["tokens"]]
+        k = median(ratios) if len(ratios) >= MIN_GROUP else 1
+        mid = est["tokens"] * k
+        low, high = min(low, mid), max(high, mid)
+        basis = f"estimate by {est.get('by') or '?'}" + (f" × {k:.2f} (how {len(ratios)} of theirs turned out)" if k != 1 else "")
+    us = [used[t["id"][:8]] for t in group]
+    plain = sum(u["in"] + u["out"] for u in us)
+    per_token = (sum(u["cost"] for u in us) / plain) if plain else DEFAULT_COST_PER_TOKEN
+    reqs = sum(u["requests"] for u in us)
+    per_request = plain / reqs if reqs else 25_000
+    return {"tokens": round(mid), "low": round(low), "high": round(high), "cost": round(mid * per_token),
+            "requests": max(1, round(mid / per_request)), "basis": basis}
+
+
+def shares(pred, surfaces, learned):
+    """What share of each surface's windows the prediction would take, against what is left there now."""
+    out = []
+    for s in surfaces:
+        if s["kind"] == "local":
+            out.append({"surface": s["surface"], "window": None, "fits": True})
+            continue
+        org = s.get("org") or CLI_ORGS.get(s.get("account") or "")
+        ws = []
+        for w in s["windows"]:
+            if s["kind"] == "claude" and w["window"] in DEFAULT_PER_PCT:
+                rate, learnt = per_pct(org, w["window"], learned)
+                need = pred["cost"] / rate
+                left = None if w["used_pct"] is None else max(0.0, 100 - w["used_pct"])
+                ws.append({"window": w["window"], "need": round(need, 1), "left": left, "unit": "%", "learned": learnt,
+                           "fits": left is None or need <= left})
+            elif w["window"] == "day" and w.get("unit") == "requests":
+                left = None if not w.get("total") else w["total"] - (w.get("used") or 0)
+                ws.append({"window": "day", "need": pred["requests"], "left": left, "unit": "requests", "learned": True,
+                           "fits": left is None or pred["requests"] <= left})
+        out.append({"surface": s["surface"], "available": s["available"], "windows": ws,
+                    "fits": s["available"] and all(w["fits"] for w in ws)})
+    return out
+
+
+# ---- picking the model ----
+KINDS = ("chat", "read", "chore", "code")   # chat/read: any model; chore: small code (OpenCode on free cloud, or
+#   Claude); code: ~/system, apply tier, design, several repos — Claude only
+MARGIN = 1.5            # room is checked for the prediction × this (predictions run low; see part 3)
+RANK = {"local": 0, "free cloud": 1, "claude": 2}
+MIN_CODE_TPM = 30_000   # a coding job (OpenCode) sends its whole context each step: Groq's free 8k tokens a minute is too small
+
+
+def can_do(s, kind, pin=None):
+    """Can this surface take the work? The kind sets who may (KINDS); a pin narrows it to one harness or model: "claude"
+    (any Claude account), "claude:desktop:NAME" (that one), "opencode:gemini-3.8-flash" or "groq" (a free cloud model
+    or provider, by name)."""
+    k = s["kind"]
+    ok = {"chat": True, "read": True, "chore": k in ("free cloud", "claude"), "code": k == "claude"}[kind]
+    if ok and kind == "chore" and k == "free cloud":
+        tpm = next((w.get("total") for w in s["windows"] if w["window"] == "minute" and w.get("unit") == "tokens"), None)
+        ok = not tpm or tpm >= MIN_CODE_TPM
+    if not ok or not pin:
+        return ok
+    pin = pin.lower()
+    name = s["surface"].lower()
+    if pin == "claude":
+        return k == "claude"
+    if pin.startswith("claude:"):
+        return name == pin or name.startswith(pin + ":")
+    if pin == "local" or pin.startswith("local:"):   # local:MODEL: the local surface (handoff runs that model)
+        return k == "local"
+    pin = pin.split(":", 1)[1] if pin.startswith("opencode:") else pin
+    return k != "claude" and (name == pin or name.startswith(pin + ":") or name.endswith(":" + pin) or name.endswith("/" + pin))
+
+
+def is_desktop(name):
+    """A desktop app (claude:desktop:NAME, and any vendor's the same way): only someone sitting there starts its work."""
+    return ":desktop:" in name.lower()
+
+
+def unattended_pin(pin, surfaces):
+    """Unattended work pinned to a desktop app: the same account's CLI if there is one, else the vendor's any CLI."""
+    if not pin or not is_desktop(pin):
+        return pin
+    vendor, _, account = pin.lower().partition(":desktop:")
+    cli = f"{vendor}:cli:{account}"
+    return cli if any(s["surface"].lower() == cli for s in surfaces) else vendor
+
+
+def pick(pred, surfaces, learned, now, kind="code", private=False, pin=None, avoid=(), unattended=False):
+    """The model for a piece of work (docs/orchestration.md → 4): can it, may it, has it room, best of the rest; with
+    none, when. Returns {surface, why, considered: [{surface, fit, why}], when?}."""
+    padded = {**pred, "cost": pred["cost"] * MARGIN, "requests": max(1, round(pred["requests"] * MARGIN))}
+    fits = {x["surface"]: x for x in shares(padded, surfaces, learned)}
+    considered, ok, later, big = [], [], [], 0
+    if unattended:
+        pin = unattended_pin(pin, surfaces)
+    for s in surfaces:
+        name = s["surface"]
+        if unattended and is_desktop(name):
+            considered.append({"surface": name, "fit": False,
+                               "why": "may not: a desktop app waits for someone to click; unattended work goes to a CLI"})
+            continue
+        if name in avoid:
+            considered.append({"surface": name, "fit": False, "why": "tried already: the work failed or stalled there"})
+            continue
+        if not can_do(s, kind, pin):
+            considered.append({"surface": name, "fit": False, "why": f"can't: {kind}" + (f", pinned to {pin}" if pin else "")})
+            continue
+        if private and s["kind"] != "local":
+            considered.append({"surface": name, "fit": False, "why": "may not: private work stays on this machine"})
+            continue
+        f = fits[name]
+        if f["fits"]:
+            considered.append({"surface": name, "fit": True, "why": "stale reading" if s["stale"] else "has room"})
+            ok.append((s, f))
+            continue
+        # no room now: when would it have room? The surface's reset, or the reset of each window it doesn't fit in
+        blocking = [w for w in f.get("windows") or [] if not w["fits"]]
+        too_big = [w for w in blocking if w["unit"] == "%" and w["need"] > FULL]
+        if s["kind"] == "claude" and not too_big:   # a reading without windows (a limit message): size it anyway
+            org = s.get("org") or CLI_ORGS.get(s.get("account") or "")
+            too_big = [wn for wn in DEFAULT_PER_PCT if padded["cost"] / per_pct(org, wn, learned)[0] > FULL]
+        why = "out" if not s["available"] else "no room: " + ", ".join(
+            f"{w['window']} needs {w['need']}{'%' if w['unit'] == '%' else ' req'} of {round(w['left']) if w['unit'] == '%' else w['left']}"
+            f"{'%' if w['unit'] == '%' else ''} left" for w in blocking)
+        resets = [at(s["until"])] if not s["available"] else []
+        byname = {w["window"]: w for w in s["windows"]}
+        resets += [at(byname[w["window"]]["resets"]) for w in blocking]
+        if too_big:
+            why += " (more than a whole window)"
+            big += 1
+        elif resets and all(resets):
+            later.append((max(resets), s))
+        considered.append({"surface": name, "fit": False, "why": why})
+    if ok:
+        best, _ = min(ok, key=lambda sf: rank(sf[0], now, sf[1]))
+        return {"surface": best["surface"], "kind": best["kind"], "account": best.get("account"),
+                "why": next(c["why"] for c in considered if c["surface"] == best["surface"]), "considered": considered}
+    why = "too big for a whole window anywhere: split it" if big and not later else "none has room"
+    if private and not later and not any(c["fit"] or c["why"].startswith("has room") for c in considered) and \
+            all(c["why"].startswith(("may not", "can't")) for c in considered):
+        why = f"private: only this machine's model may do it, and it can't do {kind} work (do it yourself, or --kind chat)"
+    out = {"surface": None, "considered": considered, "why": why}
+    if later:
+        t, s = min(later, key=lambda ts: (ts[0], RANK[ts[1]["kind"]]))
+        out.update(when=t.isoformat(), then=s["surface"])
+    return out
+
+
+def rank(s, now, f):
+    """Cheapest first (local < free cloud < Claude); fresh readings before stale ones. Among Claude accounts, the most
+    week left per hour to its reset (what would otherwise go unused at the reset), and a CLI account (the system can
+    start it) before a desktop one. Among free cloud models, the most of the day left."""
+    def left(wname):
+        w = next((w for w in f.get("windows") or [] if w["window"] == wname), None)
+        return None if not w or w["left"] is None else w["left"]
+    score = 0.0
+    if s["kind"] == "claude":
+        wk = next((w for w in s["windows"] if w["window"] == "week"), None)
+        lft = left("week")
+        if lft is not None and wk and wk.get("resets"):
+            hours = max(1.0, (at(wk["resets"]) - now).total_seconds() / 3600)
+            score = -lft / hours
+        elif lft is not None:
+            score = -lft / (7 * 24)
+    elif s["kind"] == "free cloud":
+        w = next((w for w in s["windows"] if w["window"] == "day" and w.get("total")), None)
+        score = -(w["total"] - (w.get("used") or 0)) / w["total"] if w else 0.0
+    return (s["stale"], RANK[s["kind"]], score, ":desktop:" in s["surface"], s["surface"])
+
+
+# ---- capacity for the planner's scheduler (docs/orchestration.md → 6) ----
+PERIOD_MIN = {"5-hour": 300, "week": 7 * 24 * 60, "day": 24 * 60}
+AI = re.compile(r"^(claude|opencode|local|groq|gemini)(:|$)")
+
+
+def capacity(tasks, surfaces, learned, runs, estimates, now):
+    """What the planner's scheduler levels AI tasks against: pools (each surface's windows: % left now, the next reset,
+    the period) and costs (each open task assigned to a model: the % of each window it would take on each surface that
+    can take it, best first, the margin included). Free cloud windows count requests as a % of the day's allowance."""
+    pools = {}
+    for s in surfaces:
+        if s["kind"] == "local":
+            continue
+        ws = []
+        for w in s["windows"]:
+            if w["window"] not in PERIOD_MIN or (w["window"] == "day" and not w.get("total")):
+                continue
+            left = 0.0 if not s["available"] and w["used_pct"] is not None and w["used_pct"] >= FULL else \
+                None if w["used_pct"] is None else max(0.0, 100 - w["used_pct"])
+            resets = w["resets"] or (s["until"] if not s["available"] else None)
+            ws.append({"window": w["window"], "left_pct": left, "resets": resets, "period_min": PERIOD_MIN[w["window"]]})
+        if not s["available"] and not any(x["left_pct"] == 0 for x in ws):
+            # out with no window saying so (a limit message without one): nothing left until it's back
+            ws.append({"window": "out", "left_pct": 0.0, "resets": s["until"], "period_min": None})
+        pools[s["surface"]] = {"kind": s["kind"], "windows": ws}
+    costs = {}
+    for t in tasks:
+        who = (t.get("assignee") or "").lower()
+        if t.get("done") or not AI.match(who):
+            continue
+        pred = predict(t, tasks, runs, estimates)
+        padded = {**pred, "cost": pred["cost"] * MARGIN, "requests": max(1, round(pred["requests"] * MARGIN))}
+        pin = None if who == "any" else who
+        kind = "code" if who.startswith("claude") else "chore"
+        fits = {x["surface"]: x for x in shares(padded, surfaces, learned)}
+        mine = []
+        for s in surfaces:
+            if s["surface"] not in pools or not can_do(s, kind, pin):
+                continue
+            need = {}
+            for w in fits[s["surface"]].get("windows") or []:
+                if w["unit"] == "%":
+                    need[w["window"]] = round(w["need"], 2)
+                elif w["unit"] == "requests" and w["window"] == "day":
+                    total = next((x.get("total") for x in s["windows"] if x["window"] == "day"), None)
+                    if total:
+                        need["day"] = round(100 * w["need"] / total, 2)
+            if s["kind"] == "claude":   # a reading without windows: size it against learned rates anyway
+                org = s.get("org") or CLI_ORGS.get(s.get("account") or "")
+                for wn in DEFAULT_PER_PCT:
+                    need.setdefault(wn, round(padded["cost"] / per_pct(org, wn, learned)[0], 2))
+            mine.append((rank(s, now, fits[s["surface"]]), s["surface"], need))
+        if mine:
+            costs[t["id"]] = {"tokens": pred["tokens"], "on": {name: need for _, name, need in sorted(mine)}}
+    return {"at": now.isoformat(), "pools": pools, "costs": costs}
+
+
+def planner_tasks():
+    import subprocess
+    exe = "planner"
+    for cand in (HOME / ".local/bin/planner",):
+        if cand.exists():
+            exe = str(cand)
+    r = subprocess.run([exe, "ls", "--all", "--json"], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise RuntimeError(f"planner ls failed: {(r.stderr or r.stdout).strip()[:200]}")
+    return json.loads(r.stdout)
+
+
+def estimates_by_task(path=None):
+    out = {}
+    try:
+        lines = (path or SPEND).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for l in lines:
+        if '"estimate"' in l:
+            try:
+                r = json.loads(l)
+            except ValueError:
+                continue
+            if r.get("kind") == "estimate" and r.get("task"):
+                out[r["task"][:8]] = r
+    return out
+
+
+# ---- the command ----
+
+def when(iso: str | None, now: dt.datetime) -> str:
+    t = at(iso)
+    if not t:
+        return "?"
+    t = t.astimezone()
+    return t.strftime("%H:%M") if t.date() == now.astimezone().date() else t.strftime("%a %d %b %H:%M")
+
+
+def line(s, now):
+    parts = []
+    for w in s["windows"]:
+        if w.get("total"):
+            parts.append(f"{w['window']} {w['used']}/{w['total']} {w['unit']}")
+        elif w["used_pct"] is None:
+            parts.append(f"{w['window']} {w.get('used', 0)} {w.get('unit', '')} used".replace("  ", " "))
+        else:
+            parts.append(f"{w['window']} {round(w['used_pct'])}%")
+    state = "ready" if s["available"] else f"OUT until {when(s['until'], now)}" if s["until"] else "OUT (reset unknown)"
+    resets = [f"{w['window']} resets {'~' if w['estimated'] else ''}{when(w['resets'], now)}" for w in s["windows"]
+              if w["resets"] and (w["used_pct"] or 0) > 0]
+    age = ""
+    if s["reading_at"]:
+        h = (now - at(s["reading_at"])).total_seconds() / 3600
+        age = f"{round(h * 60)}m old" if h < 1 else f"{h:.0f}h old" if h < 48 else f"{h / 24:.0f}d old"
+        age += " (stale)" if s["stale"] else ""
+    return (f"{s['surface']:34} {state:24} {' · '.join(parts):36} {'; '.join(resets):40} {age}"
+            + (f"  [{s['note']}]" if s.get("note") else "")).rstrip()
+
+
+
+# ---- live: who is working which task right now (the planner's task rows) ----
+
+ACCOUNT_NAMES = {a.key: a.name for a in acct.ACCOUNTS}
+THREAD_IDS = STATE / "claude-session"         # claude-session keeps each thread's conversation id here
+LIVE_TAIL = 600_000                           # bytes of a transcript's end read for its latest steps
+# the planner's "Send to Claude" message names the task by its short id
+PLANNER_SEND = re.compile(r"\[planner\] Please work on this task: .*?\(id ([0-9a-f]{8})", re.S)
+
+
+def short_path(p: str) -> str:
+    p = str(p or "")
+    h = str(HOME)
+    if p.startswith(h + "/"):
+        p = "~" + p[len(h):]
+    parts = p.split("/")
+    return p if len(parts) <= 4 else "…/" + "/".join(parts[-3:])
+
+
+def one_line(text: str, n: int = 160, md: bool = True) -> str:
+    """The first line with words in it, cut at n; `md`: without markdown's marks (what it said, not a command)."""
+    for ln in str(text or "").splitlines():
+        ln = (re.sub(r"(\*\*|__|`|^#+ |^> )", "", ln) if md else ln).strip()
+        if ln:
+            return ln if len(ln) <= n else ln[: n - 1] + "…"
+    return ""
+
+
+def tool_step(name: str, inp: dict):
+    """A tool call as a step anyone can read: (kind, text), or None for plumbing (planning, tool loading)."""
+    inp = inp if isinstance(inp, dict) else {}
+    base = name.split("__")[-1]
+    if name == "Bash":
+        if inp.get("description"):
+            return "tool", one_line(inp["description"])
+        return "command", one_line(inp.get("command"), 200, md=False)
+    if name in ("Read", "NotebookRead"):
+        return "tool", f"Reading {short_path(inp.get('file_path') or inp.get('notebook_path'))}"
+    if name in ("Edit", "MultiEdit", "NotebookEdit"):
+        return "tool", f"Editing {short_path(inp.get('file_path') or inp.get('notebook_path'))}"
+    if name == "Write":
+        return "tool", f"Writing {short_path(inp.get('file_path'))}"
+    if name == "Grep":
+        return "tool", f"Searching for '{one_line(inp.get('pattern'), 60)}'"
+    if name == "Glob":
+        return "tool", f"Finding {one_line(inp.get('pattern'), 60)}"
+    if name == "WebSearch":
+        return "tool", f"Searching the web: {one_line(inp.get('query'), 100)}"
+    if name == "WebFetch":
+        return "tool", f"Reading {re.sub(r'^https?://', '', str(inp.get('url') or ''))[:80]}"
+    if name in ("Agent", "Task"):
+        return "tool", f"Agent: {one_line(inp.get('description') or inp.get('prompt'), 100)}"
+    if base == "update_plan":
+        cur = next((i.get("content") for i in inp.get("items") or [] if i.get("status") == "in_progress"), None)
+        return ("tool", f"Step: {one_line(cur, 120)}") if cur else None
+    if name in ("ToolSearch", "TodoWrite", "TaskCreate", "TaskUpdate") or base in ("wrap_up", "mark_chapter"):
+        return None
+    return "tool", f"Using {base.replace('_', ' ')}"
+
+
+def live_session(f: Path, acc: str, now: dt.datetime, threads: dict, orgs: dict, names: dict, window_min: float):
+    """One transcript's live state, or None when it isn't on a task."""
+    try:
+        size = f.stat().st_size
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - LIVE_TAIL))
+            data = fh.read()
+    except OSError:
+        return None
+    lines = data.splitlines()
+    if size > LIVE_TAIL:
+        lines = lines[1:]                     # the first is cut
+    task, since, model, entry = None, None, None, None
+    steps, last_at, last = [], None, None     # last: "tool" (a call pending), "user" (model's turn), "end" (its turn ended)
+    found = False
+    for raw in lines:
+        if b'"assistant"' not in raw and b'"user"' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        typ, ts, m = d.get("type"), d.get("timestamp"), d.get("message")
+        if typ not in ("assistant", "user") or not isinstance(m, dict) or d.get("isSidechain"):
+            continue
+        entry = entry or d.get("entrypoint")
+        last_at = ts or last_at
+        content = m.get("content")
+        if typ == "user":
+            texts = [content] if isinstance(content, str) else [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+            for t in texts:
+                hit = PLANNER_SEND.search(t or "")
+                if hit and hit.group(1) != task:
+                    task, since, found, steps = hit.group(1), ts, True, []
+            last = "user"
+            continue
+        if m.get("model") and m["model"] != "<synthetic>":
+            model = m["model"]
+        for c in content or []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "text" and c.get("text", "").strip():
+                steps.append({"at": ts, "kind": "say", "text": one_line(c["text"])})
+            elif c.get("type") == "tool_use":
+                inp = c.get("input") or {}
+                for t in task_moves(str(inp.get("command") or "") if isinstance(inp, dict) else ""):
+                    found = True
+                    if t != task:
+                        task, since = t, ts if t else None
+                st = tool_step(str(c.get("name") or ""), inp)
+                if st and st[1]:
+                    steps.append({"at": ts, "kind": st[0], "text": st[1]})
+        stop = m.get("stop_reason")
+        last = "tool" if stop == "tool_use" or any(isinstance(c, dict) and c.get("type") == "tool_use" for c in content or []) \
+            else "end" if stop in ("end_turn", "stop_sequence", "max_tokens") else last
+    reg = read_json(REGISTRY / f"{f.stem}.json") or {}   # what the hooks recorded (docs/orchestration.md → Session registry)
+    if not found:                             # named before the tail: the registry's link, else the Stop hook's note
+        task = (reg.get("task") or "")[:8] or (read_json(SESSIONS / f"{f.stem}.json") or {}).get("task")
+    if not task or task == LEAD:
+        return None
+    seen = at(last_at)
+    age = (now - seen).total_seconds() / 60 if seen else 1e9
+    state = ("waiting" if last == "end" else "working" if (last == "tool" and age < window_min) or age < 5 else "idle")
+    rseen = at(reg.get("lastAt"))
+    if reg.get("state") in ("working", "waiting") and rseen and (now - rseen).total_seconds() < window_min * 60:
+        state = reg["state"]                  # the hooks say it outright: a guess from the tail is for sessions without them
+    if entry == "claude-desktop":
+        surface, account = "app", names.get(orgs.get(f.stem)) or ACCOUNT_NAMES.get(acc, acc)
+    else:
+        surface, account = ("thread" if threads.get(acc) == f.stem else "cli"), ACCOUNT_NAMES.get(acc, acc)
+    # dedupe repeats (a tool's line twice in a row), keep the newest few
+    out = []
+    for s_ in steps:
+        if not out or out[-1]["text"] != s_["text"]:
+            out.append(s_)
+    return {"session": f.stem, "task": task, "account": account, "surface": surface, "model": model, "state": state,
+            "since": since, "lastAt": last_at, "activity": out[-6:], "transcript": str(f)}
+
+
+def live(minutes: float = 30, now: dt.datetime | None = None, confs: dict = CLI_CONFS):
+    """The Claude sessions on a planner task now (transcripts written in the last `minutes`), newest first."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cut = now.timestamp() - minutes * 60
+    threads = {a: (THREAD_IDS / f"{a}.id").read_text().strip() for a in confs if (THREAD_IDS / f"{a}.id").exists()}
+    recent = []
+    for acc, conf in confs.items():
+        for f in (conf / "projects").glob("*/*.jsonl"):
+            try:
+                if f.stat().st_mtime >= cut:
+                    recent.append((acc, f))
+            except OSError:
+                pass
+    orgs, names = (session_orgs(), {o: n for o, n in desktop_orgs().items()}) if recent else ({}, {})
+    out = [s for acc, f in recent if (s := live_session(f, acc, now, threads, orgs, names, minutes))]
+    return sorted(out, key=lambda s: s.get("lastAt") or "", reverse=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="usage", description="what every model and account has left now (docs/orchestration.md)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("now")
+    n.add_argument("--json", action="store_true")
+    sp = sub.add_parser("spent")
+    sp.add_argument("--task")
+    sp.add_argument("--since", type=float, help="days")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--by", choices=["outcome"], help="outcome: coding jobs per model and size, how each ended")
+    e = sub.add_parser("estimate")
+    e.add_argument("task")
+    e.add_argument("tokens")
+    e.add_argument("--by", default=os.environ.get("PLANNER_AS", "claude"))
+    pr = sub.add_parser("predict")
+    pr.add_argument("task")
+    pr.add_argument("--json", action="store_true")
+    pk = sub.add_parser("pick")
+    pk.add_argument("task", nargs="?")
+    pk.add_argument("--kind", choices=KINDS)
+    pk.add_argument("--private", action="store_true")
+    pk.add_argument("--to", dest="pin")
+    pk.add_argument("--avoid", action="append", default=[])
+    pk.add_argument("--unattended", action="store_true")
+    pk.add_argument("--tokens")
+    pk.add_argument("--json", action="store_true")
+    le = sub.add_parser("learn")
+    le.add_argument("--json", action="store_true")
+    ca = sub.add_parser("capacity")
+    ca.add_argument("--tasks", help="the planner's tasks as JSON (a file, or - for stdin): from the planner's server, "
+                                    "which can't be asked back while it schedules")
+    sub.add_parser("hook")
+    lv = sub.add_parser("live")
+    lv.add_argument("--minutes", type=float, default=30)
+    lv.add_argument("--json", action="store_true")
+    inf = sub.add_parser("infer")
+    inf.add_argument("--apply", action="store_true", help="write a link record for each session with exactly one task")
+    inf.add_argument("--json", action="store_true")
+    sc = sub.add_parser("scan")
+    sc.add_argument("transcripts", nargs="+")
+    o = ap.parse_args(argv)
+    now = dt.datetime.now(dt.timezone.utc)
+    if o.cmd == "hook":
+        try:
+            ev = json.load(sys.stdin)
+            if ev.get("session_id") and ev.get("transcript_path"):
+                record_session(ev["session_id"], ev["transcript_path"])
+        except Exception as err:  # noqa: BLE001 — a hook never stops the session
+            print(f"usage hook: {err}", file=sys.stderr)
+        return 0
+    if o.cmd == "live":
+        sessions = live(o.minutes, now)
+        if o.json:
+            print(json.dumps({"at": now.isoformat(), "sessions": sessions}))
+            return 0
+        for x in sessions:
+            print(f"{x['task'][:8]}  {x['state']:7}  {x['model'] or '?':22} {x['account']} ({x['surface']})  {x['session'][:8]}")
+            for a in x["activity"][-3:]:
+                print(f"           {'$ ' if a['kind'] == 'command' else ''}{a['text']}")
+        if not sessions:
+            print("no Claude session is on a task now")
+        return 0
+    if o.cmd == "scan":
+        for t in o.transcripts:
+            conf = next((q for q in Path(t).resolve().parents if q.name.startswith(".claude")), None)
+            recs = record_session(Path(t).stem, t, env={"CLAUDE_CONFIG_DIR": str(conf)} if conf else {})
+            print(f"{Path(t).stem[:8]}: {sum(tokens(r) for r in recs):,} tokens in {len(recs)} record(s)")
+        return 0
+    if o.cmd == "capacity":
+        if o.tasks:
+            tasks = json.load(sys.stdin if o.tasks == "-" else open(o.tasks, encoding="utf-8"))
+        else:
+            tasks = planner_tasks()
+        print(json.dumps(capacity(tasks, readings(now), rates(now), records(), estimates_by_task(), now)))
+        return 0
+    if o.cmd == "infer":
+        found = infer()
+        runs = {r.get("ref"): 0 for r in records() if r.get("kind") == "claude" and not r.get("task")}
+        for r in records():
+            if r.get("kind") == "claude" and not r.get("task"):
+                runs[r.get("ref")] += tokens(r)
+        if o.json:
+            print(json.dumps([{"session": a, "task": b, "why": c, "tokens": runs.get(a, 0)} for a, b, c in found], indent=1))
+        else:
+            for a, b, c in sorted(found, key=lambda x: -runs.get(x[0], 0))[:25]:
+                print(f"session:{a[:8]}  {short(runs.get(a, 0)):>6}  " + (f"task:{b[:8]}  {c}" if b else f"unknown ({c})"))
+            hit = [x for x in found if x[1]]
+            print(f"{len(hit)} of {len(found)} sessions tied by their commits ({short(sum(runs.get(a, 0) for a, b, _ in hit))} of "
+                  f"{short(sum(runs.values()))} tokens)" + ("" if o.apply else "; --apply writes the links"))
+        if o.apply:
+            from_ledger = [link_record(a, b) for a, b, _ in found if b]
+            for rec in from_ledger:
+                append(rec)
+        return 0
+    if o.cmd == "learn":
+        learned = rates(now, fresh=True)
+        if o.json:
+            print(json.dumps(learned, indent=1))
+            return 0
+        names = {**{v: f"desktop {k}" for k, v in {n: o_ for o_, n in desktop_orgs().items()}.items()}}
+        for org, ws in learned.items():
+            for wname, r in ws.items():
+                print(f"{names.get(org, org[:8]):16} {wname:7} 1 % ≈ {short(r['per_pct'])} (price-weighted; "
+                      f"{r['days']} days, {short(r['low'])}–{short(r['high'])})")
+        return 0
+    if o.cmd == "predict":
+        tasks = planner_tasks()
+        ref = o.task.lower()
+        hits = [t for t in tasks if t["id"].startswith(ref)] or [t for t in tasks if t["title"].lower() == ref]
+        if len(hits) != 1:
+            print(f"usage: {'no task' if not hits else 'several tasks'} match {o.task!r}", file=sys.stderr)
+            return 2
+        t = hits[0]
+        runs = records()
+        pred = predict(t, tasks, runs, estimates_by_task())
+        mine = [r for r in runs if same_task(r.get("task"), t["id"])]
+        used = summary(mine)
+        sh = shares(pred, readings(now), rates(now))
+        if o.json:
+            print(json.dumps({"task": t["id"], "done": t.get("done"), "prediction": pred, "used": used,
+                              "estimate": estimate_of(t["id"]), "shares": sh}, indent=1))
+            return 0
+        u = used["total"]
+        print(f"{t['id'][:8]} {t['title'][:70]}")
+        print(f"  predicted ≈{short(pred['tokens'])} tokens ({short(pred['low'])}–{short(pred['high'])}), "
+              f"≈{pred['requests']} requests · {pred['basis']}")
+        if u["runs"]:
+            print(f"  used {short(u['in'] + u['out'])} tokens in {u['requests']} requests")
+        for x in sh:
+            ws = " · ".join(f"{w['window']} {'≈' if w['unit'] == '%' else ''}{w['need']}{'%' if w['unit'] == '%' else ' req'}"
+                            + (f" of {round(w['left']) if w['unit'] == '%' else w['left']}{'%' if w['unit'] == '%' else ''} left" if w["left"] is not None else "")
+                            + ("" if w["learned"] else " (default rate)") for w in x.get("windows") or [])
+            state = "fits" if x["fits"] else "out" if not x.get("available", True) else "doesn't fit"
+            print(f"  {x['surface']:34} {state:12} {ws}")
+        return 0
+    if o.cmd == "pick":
+        t = None
+        if o.task:
+            tasks = planner_tasks()
+            hits = [x for x in tasks if x["id"].startswith(o.task.lower())]
+            if len(hits) != 1:
+                print(f"usage: {'no task' if not hits else 'several tasks'} match {o.task!r}", file=sys.stderr)
+                return 2
+            t = hits[0]
+            pred = predict(t, tasks, records(), estimates_by_task())
+        else:
+            pred = {"tokens": 0, "low": 0, "high": 0, "cost": 0, "requests": 1, "basis": "no size given"}
+        if o.tokens:
+            n = amount(o.tokens)
+            pred = {"tokens": n, "low": n, "high": n, "cost": n * DEFAULT_COST_PER_TOKEN,
+                    "requests": max(1, round(n / 25_000)), "basis": "--tokens"}
+        # a private planner task (or one under a private project) stays on this machine (docs/apps.md → Private tasks)
+        o.private = o.private or bool(t and (t.get("private") or t.get("privateFrom")))
+        # a task's assignee pins it: "claude" (any Claude account) or a harness:model; "owner" pins nothing. A private
+        # task's assignee pins it only to a model on this machine (it says who made it more often than who may do it)
+        pin = o.pin or (t.get("assignee") if t and t.get("assignee") not in (None, "owner") else None)
+        pin = None if pin == "any" or (o.private and not o.pin and pin and not pin.startswith("local")) else pin
+        # a task pinned to the local model goes as a turn (it can't run OpenCode's chores)
+        kind = o.kind or ("code" if pin and pin.startswith("claude") else "read" if pin and pin.startswith("local")
+                          else "chat" if not t else "chore")
+        res = pick(pred, readings(now), rates(now), now, kind=kind, private=o.private, pin=pin, avoid=set(o.avoid),
+                   unattended=o.unattended)
+        res["prediction"], res["kind_of_work"], res["pin"] = pred, kind, pin
+        if o.json:
+            print(json.dumps(res, indent=1))
+            return 0 if res["surface"] else 1
+        head = f"{kind}{' · private' if o.private else ''}{f' · pinned {pin}' if pin else ''} · ≈{short(pred['tokens'])} tokens"
+        if res["surface"]:
+            print(f"{res['surface']}  ({head})")
+        else:
+            print(f"{res['why']} ({head})" + (f"; {res['then']} at {when(res['when'], now)}" if res.get("when")
+                                               else "" if "split" in res["why"] else "; no known reset"))
+        for c in res["considered"]:
+            print(f"  {'✓' if c['fit'] else '·'} {c['surface']:34} {c['why']}")
+        return 0 if res["surface"] else 1
+    if o.cmd == "estimate":
+        try:
+            n = amount(o.tokens)
+        except ValueError as err:
+            print(f"usage: {err}", file=sys.stderr)
+            return 2
+        append({"at": now.isoformat(timespec="seconds"), "kind": "estimate", "task": o.task.lower(), "tokens": n, "by": o.by})
+        print(f"estimate: {o.task[:8]} {short(n)} tokens")
+        return 0
+    if o.cmd == "spent":
+        runs = spent(o.task, o.since, now=now)
+        if o.by == "outcome":
+            table = outcomes(runs)
+            if o.json:
+                print(json.dumps([{"model": m, "size": b, **dict(c)} for (m, b), c in sorted(table.items())], indent=1))
+                return 0
+            if not table:
+                print("no coding jobs yet")
+            for (m, b), c in sorted(table.items()):
+                print(f"  {m:34} {b:8} {c['jobs']:>3} jobs  " + ", ".join(f"{v} {k}" for k, v in sorted(c.items()) if k != "jobs"))
+            return 0
+        s = summary(runs)
+        if o.json:
+            print(json.dumps({"task": o.task, **s, **({"runs": runs, "estimate": estimate_of(o.task)} if o.task else {})}, indent=1))
+            return 0
+        t = s["total"]
+        est = estimate_of(o.task) if o.task else None
+        if est:
+            print(f"estimate: {short(est['tokens'])} tokens (by {est.get('by') or '?'})")
+        print(f"{'all' if not o.task else o.task}: {short(t['in'] + t['out'])} tokens ({short(t['in'])} in, "
+              f"{short(t['out'])} out, {short(t['cached'])} cached) · {t['requests']} requests · {t['runs']} runs")
+        if not o.task:      # chat is conversation, not task work: say so apart, so "no task" means work that lost its link
+            un = defaultdict(int)
+            for r in runs:
+                if not r.get("task"):
+                    un["chat" if r.get("kind") == "chat" else "work"] += tokens(r)
+            allt = t["in"] + t["out"]
+            if allt:
+                print(f"  without a task: {short(un['work'])} of work ({100 * un['work'] // allt}% of all) + {short(un['chat'])} of chat (conversation, not task work)")
+            big = defaultdict(int)
+            for r in runs:
+                if r.get("kind") == "claude" and not r.get("task") and r.get("ref"):
+                    big[r["ref"]] += tokens(r)
+            for ref, n in sorted(big.items(), key=lambda kv: -kv[1])[:3]:
+                print(f"    largest without a task: session:{str(ref)[:8]}  {short(n)}   (`usage infer` tries its commits)")
+        for k in ("task", "kind", "surface") if not o.task else ("kind", "surface"):
+            for name, v in sorted(s[k].items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"]))[:15]:
+                print(f"  {k:8} {name:40} {short(v['in'] + v['out']):>7}  {v['requests']:>5} req")
+        return 0
+    rs = readings(now)
+    if o.json:
+        print(json.dumps({"at": now.isoformat(), "surfaces": rs}, indent=1))
+        return 0
+    for s in rs:
+        print(line(s, now))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

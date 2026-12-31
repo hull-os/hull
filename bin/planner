@@ -1,0 +1,1375 @@
+#!/usr/bin/env python3
+"""planner — plan work in the planner app (tasks, projects, links, CPM schedule, what waits for the owner's check) from the command line.
+
+The planner app (personal-calendar, docs/apps.md) runs a local server on 127.0.0.1:8770; this is a thin client
+for its API, made for Claude sessions and scripts. Every change reschedules (CPM, like Primavera P6).
+
+  planner ls [REF] [--all] [--json]      the task tree (open tasks; --all adds done ones); REF = only that subtree
+  planner ls --status STATUS             only open tasks with that status, one per line: "user check" (waiting
+                                         for the owner to try it and check it off), "in progress", "not started",
+                                         "paused", "built", "build failed"…; projects that only roll one up aren't listed
+  planner next [-n N] [--owner]          what to work on: overdue, then critical, then priority, then start
+                                         (skips "Owner: …" tasks unless --owner)
+  planner show REF [--json]              one task: notes, schedule, links (for ls/show/path, REF may be words of the
+                                         title, unquoted: planner show local agent)
+  planner path REF [--json]              the critical path of a project: the chain of tasks that sets its finish,
+                                         with planned/actual dates, float and slip against its baseline
+  planner add TITLE [options]            new task; prints its id
+  planner edit REF [options]             change a task (only the options you give)
+  planner link-session REF SESSION [--clear]
+                                         record that a Claude session works on a task (its registry record; a command
+                                         naming a task does it by itself: start, note, progress, edit, build, pause,
+                                         resume; done clears it): handoff uses this for the thread
+  planner start REF [--at TIME] [--undo] record that work on a task started (now, or --at an earlier time)
+  planner progress REF --left 40m | --pct N   report progress: the work left now (or % complete). It counts down
+                                         while the task runs, so report again when the estimate turns out wrong
+  planner pause REF [--until TIME]       stop work on a started task (it stops counting down), optionally until a
+                                         planned resume
+  planner resume REF                     go on with a paused task
+  planner record-build REF --result R [--generation N] [--job ID]
+                                         a system version a build of the task produced (sysbuild does this)
+  planner note REF TEXT                  append a dated line to a task's notes ("2026-12-13 — TEXT")
+  planner build REF STATUS [--detail TEXT] [--job ID] | planner build REF --clear
+                                         also: `planner build REF testing` while you test, and `planner build REF
+                                         "user check"` when the owner should try it (their click checks it off)
+                                         a build of the task's changes (set by sysbuild): queued, checking, building,
+                                         fixing hashes, switching, restarting, verifying, rolling back; then built,
+                                         build failed or rolled back (stays until work goes on). It is the task's status
+  planner done REF [--took 40m | --started TIME] [--undo]
+                                         check a task off (or back on); records its actual finish. If it was never
+                                         started, say how long it took (or when it started), or it gets no length
+  Baselines are the owner's: they are set in the planner app (right-click a project in the Gantt), not here.
+  planner link PRED SUCC [--kind FS] [--lag 1d]    SUCC can't start (FS) until PRED finishes
+  planner unlink PRED SUCC
+  planner rm REF                         delete a task (refused if it has subtasks)
+  planner event add TITLE --at WHEN [--for 1h] [--where PLACE] [--repeat weekly] [--until DAY] [--remind 15m]
+                                         a calendar event (not a task: a time, no checkbox, not scheduled); prints
+                                         its id and a line. WHEN: 'fri 10:00', 'tomorrow 3pm', '2026-12-21 09:30',
+                                         or a day alone for all day (--for 3d: three days). Reminds 15m before unless
+                                         --remind says otherwise (none: no reminder; all-day events: none by default)
+  planner event edit REF [--at] [--for] [--where|none] [--repeat|none] [--until] [--remind] [--title] [--notes]
+                                         change an event (only what you give; --for alone keeps its start)
+  planner event rm REF                   delete an event (a repeating one: the whole series)
+  planner agenda [DAY|week] [--days N] [--tasks] [--json]
+                                         what's on a day (default today) or the next 7 days: events with times and
+                                         places, and task deadlines (--tasks: scheduled tasks too)
+  planner log [REF] [-n N] [--of WHO]    the change log, newest first (all changes, or those touching one task):
+                                         when, who (owner = the planner app, claude, …), what. Every change is in it;
+                                         --of: only changes by WHO (PLANNER_ACTOR of whoever made them)
+  planner undo CHANGE                    put back what a change (an id from `planner log`) changed; refused if that
+                                         was changed again since (undo the later change first). An undo can be undone
+
+REF: an id, an id prefix (4+ characters) or an exact title (case doesn't matter); for event edit/rm, an event's.
+Options for add/edit:
+  --parent REF | --parent none           put it under a project / summary task
+  --notes TEXT | --notes-file PATH | --notes -   the task's notes (markdown; - reads stdin; max 5000 chars)
+  --priority none|low|medium|high|urgent|0..1
+  --length 2d | 4h | 30m | 0             working time (0 = milestone); a length hands the dates to the scheduler
+  --milestone                            a milestone (= --length 0): a goal or a release. Link the important tasks it
+                                         waits on with --after; it completes itself when they (and what they wait on)
+                                         are done
+  --no-length                            back to an unscheduled task
+  --due YYYY-MM-DD[THH:MM] | --due none  deadline
+  --not-before YYYY-MM-DD | none         start no earlier than (scheduled tasks)
+  --constraint TYPE[:DATE] | none        a P6 constraint: SNET/SNLT start no earlier/later than, FNET/FNLT finish
+                                         no earlier/later than, MSO/MFO must start/finish on (DATE YYYY-MM-DD[THH:MM]),
+                                         ALAP as late as possible (no date)
+  --after REF[:KIND][+LAG]               predecessor link (repeatable), e.g. --after "Design:FS+1d"
+  --pct 0..100                           percent complete
+  --title TEXT                           rename (edit only)
+  --by NAME                              author recorded on new tasks (default: claude; env PLANNER_AS)
+  --assignee owner|NAME                  who does it (default: the author, or owner for "Owner: …" tasks); an
+                                         agent's tasks are scheduled around the clock, the owner's in work hours
+  --source NAME --source-ref TEXT        where it came from (e.g. system / docs/apps.md#browse)
+  --private | --no-private              private: it holds sensitive information, so it stays off cloud models. A task
+                                         under a private project is private too. In a Claude Code session (cloud) a
+                                         private task shows only as its id and "private task", and can't be changed;
+                                         run by agentd for the local agent, output naming one keeps the turn on the
+                                         local model (docs/apps.md → Private tasks)
+  --tokens 200k | 1.5M                   expected tokens (kept in the usage ledger, not the planner's database);
+                                         `show` prints it beside the prediction (usage predict: from finished tasks
+                                         like it), the share of each Claude account it would take, and what was used
+
+tier: do
+tier read: ls, next, show, path, log, agenda
+undo add, edit, done, progress, note, build, pause, resume, start, link, unlink, rm, undo, event: planner undo {after}
+after: planner log -n 1 --of {by}
+see: docs/apps.md → Planning
+card add, edit, done, note, start, pause, resume, progress, link, unlink, rm, ls, next, show: action tasks
+card event: action event
+card agenda: action agenda
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+SERVER = os.environ.get("PLANNER_URL", "http://127.0.0.1:8770")
+WORK_DAY = 480  # working minutes in a day on the default calendar (Mon–Fri 9–5)
+PRIORITIES = {"none": 0, "low": 0.25, "medium": 0.5, "high": 0.75, "urgent": 1}
+
+
+class Fail(Exception):
+    pass
+
+
+# --- API -------------------------------------------------------------------------------------------------------
+
+def call(method, path, body=None):
+    if HIDE_PRIVATE and method != "GET":
+        for tid, _ in PRIVATE.items():
+            if tid in path:
+                raise Fail(f"planner: task {tid[:8]} is private: it stays off cloud models, so a Claude session can't "
+                           "change it (the planner app or the local agent can)")
+    data = json.dumps(body).encode() if body is not None else None
+    # who is changing the plan, for the planner's change log (`planner log`); PLANNER_ACTOR overrides
+    actor = os.environ.get("PLANNER_ACTOR", "claude")
+    req = urllib.request.Request(SERVER + path, method=method, data=data,
+                                 headers={"Content-Type": "application/json", "X-Planner-Actor": actor})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read() or b"{}").get("error") or e.reason
+        except ValueError:
+            msg = e.reason
+        if e.code == 503:   # the server is up, the database (Supabase) isn't reachable: usually the network
+            raise Fail(f"planner: {msg}. Check with `planner ls` once the network is back before retrying.") from None
+        raise Fail(f"planner: {msg}") from None
+    except TimeoutError:
+        raise Fail("planner: the server took over 90 s (slow network?). If this was a change, check with "
+                   "`planner ls` before retrying: it may still have been saved.") from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            raise Fail("planner: the server took over 90 s (slow network?). If this was a change, check with "
+                       "`planner ls` before retrying: it may still have been saved.") from None
+        raise Fail(f"planner: no server at {SERVER}. It's the user service: systemctl --user restart personal-calendar-server") from None
+
+
+def all_series():
+    d = dt.date.today().isoformat()
+    return call("GET", f"/api/personal/events?from={d}&to={d}")["series"]
+
+
+# --- private tasks (kept off cloud models; docs/apps.md → Private tasks) ---------------------------------------
+# A Claude Code session is a cloud model: there a private task (or one under a private project) is shown only as its id
+# and "private task", and changes to it are refused. Run by agentd (for the local agent, which may be on a cloud model):
+# lists hide private tasks the same way, so `planner ls` / `next` stay fine for a cloud model; a command that names one
+# (show, ls of it, note, edit, done, --parent, --after, link…) shows it in full and writes $AGENTD_LOCAL_ONLY_FILE, so
+# agentd marks the reply local_only and that turn stays on the local model. (Before 2026-12-23's eval, every list named
+# every private task, so one private task anywhere sent nearly every planner question to the 8B model, which got lost.)
+HIDE_PRIVATE = os.environ.get("CLAUDECODE") == "1" or os.environ.get("PLANNER_HIDE_PRIVATE") == "1"
+PRIVATE = {}   # id → title of every private task seen (before hiding)
+HIDDEN_TITLE = "private task"
+FLAG = [None]  # agentd's AGENTD_LOCAL_ONLY_FILE (taken out of the environment, so children don't write it)
+REVEAL = [False]   # run by agentd, and the command names a private task: show them all (and flag the output)
+
+
+def hiding():
+    return HIDE_PRIVATE or (bool(FLAG[0]) and not REVEAL[0])
+
+
+def is_private(t):
+    return bool(t.get("private") or t.get("privateFrom"))
+
+
+def hide(t):
+    """What a cloud model may see of a private task: its place in the tree and the schedule, nothing it says."""
+    t.update(title=HIDDEN_TITLE, description=None, location=None, source=None, sourceRef=None, builds=[],
+             hidden=True)
+    if t.get("build"):
+        t["build"] = {**t["build"], "detail": None}
+    if t.get("schedule"):
+        t["schedule"] = {**t["schedule"], "note": None}
+    return t
+
+
+def note_private(items):
+    for t in items:
+        if is_private(t):
+            PRIVATE[t["id"]] = t["title"]
+            if hiding():
+                hide(t)
+    return items
+
+
+def tasks():
+    return note_private([s for s in all_series() if s["isTask"]])
+
+
+class Recorder:
+    """stdout, kept as well: what was printed, to see whether it named a private task (for agentd)."""
+    def __init__(self, out):
+        self.out, self.text = out, []
+
+    def write(self, x):
+        self.text.append(x)
+        return self.out.write(x)
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
+def names_private(a):
+    """Run by agentd: does this command name a private task (its REF, --parent, --after, link's tasks)? Then it is
+    shown in full (REVEAL) and the output stays on this machine."""
+    if a.cmd == "event":
+        return False
+    refs = [getattr(a, k, None) for k in ("ref", "parent", "pred", "succ")]
+    refs += [after_spec(x)[0] for x in getattr(a, "after", None) or []]
+    refs = [r for r in refs if r and r.lower() != "none"]
+    if not refs:
+        return False
+    global NAMED
+    REVEAL[0] = True   # match against the real titles
+    try:
+        items = tasks()
+    except Fail:
+        return False
+    finally:
+        REVEAL[0] = False
+    named, hit = NAMED, False
+    for r in refs:
+        try:
+            hit = hit or is_private(resolve(r, items))
+        except Fail:
+            pass
+    NAMED = named
+    return hit
+
+
+def flag_local_only(printed):
+    """Run by agentd: when the command showed a private task (REVEAL), or the output has a private task's title
+    anyway, say so in the file agentd gave."""
+    flag = FLAG[0]
+    if not flag or HIDE_PRIVATE:
+        return
+    hit = REVEAL[0] or any(title and title != HIDDEN_TITLE and title in printed for title in PRIVATE.values())
+    if hit:
+        with open(flag, "w") as f:
+            f.write("it shows a private planner task\n")
+
+
+LOOSE = False  # reads (ls, show, path) also find a task by words of its title; changes need an id or the exact title
+
+
+def by_words(ref, items):
+    """Tasks whose title has every word of ref; else the ones sharing the most words (2 at least), ties going to the
+    title those words cover most of."""
+    want = set(re.findall(r"[a-z0-9]+", ref.lower()))
+    if not want:
+        return []
+    def score(t):  # words in common, then how much of the title they cover ("local agent" → "Local agent")
+        title = set(re.findall(r"[a-z0-9]+", t["title"].lower())) or {""}
+        n = len(want & title)
+        return n, n / len(title)
+    have = [(score(t), t) for t in items]
+    full = [t for (n, _), t in have if n == len(want)]
+    if full:
+        return full
+    best = max((sc for sc, _ in have), default=(0, 0))
+    return [t for sc, t in have if sc == best] if best[0] >= min(2, len(want)) else []
+
+
+NAMED = None   # the task the command last named (resolve), for the session link below
+LINK_VERBS = {"start", "note", "output", "progress", "edit", "build", "pause", "resume", "record-build"}
+
+
+def link_session(task_id, clear=False, sid=None):
+    """The session running this command works on this task (docs/orchestration.md → Session registry, stage 2): written
+    into its registry record ($XDG_RUNTIME_DIR/sessions/<CLAUDE_CODE_SESSION_ID>.json: `task`, `taskAt`), merged over what
+    the hooks wrote. `planner done` clears it. No session id (a script, the agent): nothing. Never fails the command."""
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", sid or os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    if not sid or not task_id:
+        return
+    d = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "sessions")
+    rec = os.path.join(d, sid + ".json")
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(rec + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with open(rec) as f:
+                    cur = json.load(f)
+            except (OSError, ValueError):
+                cur = {"id": sid, "kind": "claude"}
+            if clear:
+                if cur.get("task") != task_id:
+                    return
+                cur.pop("task", None)
+                cur.pop("taskAt", None)
+            else:
+                cur["task"] = task_id
+                cur["taskAt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            tmp = f"{rec}.tmp.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(cur, f)
+            os.replace(tmp, rec)
+    except OSError:
+        pass
+
+
+def resolve(ref, items):
+    ref = ref.strip()
+    hit = [t for t in items if t["id"] == ref]
+    if not hit and re.fullmatch(r"[0-9a-f-]{4,}", ref):
+        hit = [t for t in items if t["id"].startswith(ref)]
+    if not hit:
+        hit = [t for t in items if t["title"].lower() == ref.lower()]
+    if not hit and LOOSE:
+        hit = by_words(ref, items)
+    if len(hit) == 1:
+        global NAMED
+        NAMED = hit[0]["id"]
+        return hit[0]
+    if not hit:
+        raise Fail(f"planner: no task matches {ref!r}")
+    raise Fail(f"planner: {ref!r} matches {len(hit)} tasks; use an id:\n" + "\n".join(f"  {t['id'][:8]}  {t['title']}" for t in hit))
+
+
+# --- parsing ---------------------------------------------------------------------------------------------------
+
+def minutes(text):
+    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*([dhm]?)", text.strip().lower())
+    if not m:
+        raise Fail(f"planner: {text!r} is not a length (2d, 4h, 30m, 0)")
+    n, unit = float(m.group(1)), m.group(2) or "d"
+    return round(n * {"d": WORK_DAY, "h": 60, "m": 1}[unit])
+
+
+def priority(text):
+    t = text.strip().lower()
+    if t in PRIORITIES:
+        return PRIORITIES[t]
+    try:
+        v = float(t)
+    except ValueError:
+        raise Fail("planner: priority is none, low, medium, high, urgent or 0..1") from None
+    if not 0 <= v <= 1:
+        raise Fail("planner: priority is 0..1")
+    return v
+
+
+def after_spec(text):
+    """REF[:KIND][+LAG] → (ref, kind, lag minutes)."""
+    m = re.fullmatch(r"(.+?)(?::(FS|SS|FF|SF))?([+-]\d+(?:\.\d+)?[dhm]?)?", text.strip(), re.I)
+    return m.group(1), (m.group(2) or "FS").upper(), minutes(m.group(3)) if m.group(3) else 0
+
+
+def notes_of(a):
+    if a.notes_file:
+        return open(a.notes_file).read()
+    if a.notes == "-":
+        return sys.stdin.read()
+    return a.notes
+
+
+# --- display ---------------------------------------------------------------------------------------------------
+
+def local(iso):
+    return dt.datetime.fromisoformat(iso).astimezone() if iso else None
+
+
+def length_text(m):
+    if m is None:
+        return ""
+    if m == 0:
+        return "milestone"
+    if m % WORK_DAY == 0:
+        return f"{m // WORK_DAY}d"
+    if m < 60:
+        return f"{m}m"
+    return f"{round(m / 60, 2):g}h"
+
+
+def pri_text(p):
+    if not p:
+        return ""
+    for name, v in sorted(PRIORITIES.items(), key=lambda kv: -kv[1]):
+        if v and p >= v - 0.124:
+            return name
+    return f"{p:g}"
+
+
+def line(t, kids):
+    s = t["schedule"]
+    bits = []
+    if t["durationMin"] is not None:
+        bits.append(length_text(t["durationMin"]))
+    if t.get("pctComplete"):
+        bits.append(f"{round(t['pctComplete'] * 100)}%")
+    if t.get("build") and not t["done"]:
+        b = t["build"]
+        bits.append(b["status"] + (f" ({b['detail']})" if b.get("detail") else ""))
+    elif s.get("actualStart") and not t["done"] and not kids:
+        bits.append("paused" if t.get("suspendedAt") else "started")
+        if s.get("remainingMin") is not None:
+            bits.append(f"{length_text(s['remainingMin'])} left" if s["remainingMin"] else "no time left")
+    if t.get("constraintType") and t["constraintType"] != "SNET":
+        bits.append(t["constraintType"] + (f" {t['constraintDate'].replace('T', ' ')}" if t.get("constraintDate") else ""))
+    if t.get("assignee") and t["assignee"] != "owner":
+        bits.append(f"for {t['assignee']}")
+    if is_private(t):
+        bits.append("private")
+    if pri_text(t["priority"]):
+        bits.append(pri_text(t["priority"]))
+    if s["earlyStart"]:
+        a = local(s["earlyStart"])
+        # a started task with no length has no finish yet
+        bits.append(f"{a:%a %b %d} → {local(s['earlyFinish']):%a %b %d}" if s["earlyFinish"] else f"from {a:%a %b %d}")
+        if s["critical"] and not kids:
+            bits.append("CRITICAL")
+    elif t["start"]:
+        bits.append(f"at {t['start'].replace('T', ' ')}")
+    if t["due"]:
+        bits.append(f"due {t['due'].replace('T', ' ')}")
+    note = "; ".join(x for x in (s.get("note") or "").split("; ") if not x.startswith("paused"))  # said above
+    if note:
+        bits.append(note)
+    if t["createdBy"] != "owner":
+        bits.append(f"by {t['createdBy']}")
+    box = "[x]" if t["done"] else "[ ]"
+    if kids and not t["done"]:
+        n = len(kids)
+        done = sum(1 for k in kids if k["done"])
+        box = f"[{done}/{n}]"
+    m = t.get("milestone")  # a milestone: how much of what it waits on is done (the API)
+    if m and m["waitsOn"] and not t["done"]:
+        bits.insert(0, f"◆ {m['done']}/{m['waitsOn']} done" + (f", {m['critical']} critical" if m["critical"] else ""))
+    r = t.get("rollup")  # a parent's roll-up from its detail tasks (the API)
+    if r and not t["done"]:
+        attention = [f"{r['userCheck']} to check" if r["userCheck"] else "",
+                     f"{r['failed']} failed" if r["failed"] else "",
+                     r["status"] if r["active"] else ""]
+        bits[:0] = [x for x in attention if x]
+    return f"task:{t['id'][:8]}  {box} {t['title']}" + (f"   · {' · '.join(bits)}" if bits else "")
+
+
+def tree(items, root=None, show_done=False):
+    by_parent = {}
+    ids = {t["id"] for t in items}
+    for t in items:
+        p = t["parentId"] if t["parentId"] in ids else None
+        by_parent.setdefault(p, []).append(t)
+    key = lambda t: (t["done"], t["schedule"]["earlyStart"] or t["start"] or "~", -(t["priority"] or 0), t["title"].lower())
+    out = []
+
+    def walk(parent, depth):
+        for t in sorted(by_parent.get(parent, []), key=key):
+            kids = by_parent.get(t["id"], [])
+            if t["done"] and not show_done:
+                continue
+            out.append("    " * depth + line(t, kids))
+            walk(t["id"], depth + 1)
+
+    if root:
+        out.append(line(root, by_parent.get(root["id"], [])))
+        walk(root["id"], 1)
+    else:
+        walk(None, 0)
+    return out
+
+
+# --- commands --------------------------------------------------------------------------------------------------
+
+def path_ids(t, items):
+    """The ids of a task and everything above it."""
+    by_id, out = {x["id"]: x for x in items}, []
+    while t:
+        out.append(t["id"])
+        t = by_id.get(t["parentId"])
+    return out
+
+
+def cmd_ls(a):
+    items = tasks()
+    root = resolve(a.ref, items) if a.ref else None
+    if a.json:
+        print(json.dumps(items, indent=1))
+        return
+    if a.status:
+        want = " ".join(a.status).lower().strip().strip("'\"")   # --status user check (unquoted) = "user check"
+        parents = {t["parentId"] for t in items if t["parentId"]}
+        hits = [t for t in items if not t["done"] and (t.get("status") or "").lower() == want and t["id"] not in parents
+                and (not root or root["id"] in path_ids(t, items))]
+        print("\n".join(line(t, []) for t in hits) if hits else f"No open tasks with status {want!r}.")
+        if hits and want == "user check":
+            print("\nThese are built and wait for you: try each one, then check it off (planner done ID) or say what's "
+                  "wrong (planner note ID …). planner show ID says what was built and what to try (its \"Done when\").")
+        return
+    rows = tree(items, root, a.all)
+    hidden = sum(1 for r in rows if f" {HIDDEN_TITLE}" in r)
+    if hidden and FLAG[0]:   # run by agentd: say how to read one (Claude sessions can't); first, as a long list is cut
+        print(f"({hidden} private task(s) shown as \"{HIDDEN_TITLE}\": `planner show ID`, or `planner show` words of its "
+              "title, reads one; the answer then stays on this machine.)\n")
+    print("\n".join(rows) if rows else "No open tasks.")
+
+
+WAITS_FOR_MODEL = re.compile(r"waits for [a-z]+:[^;]*")
+
+
+def cmd_next(a):
+    items = tasks()
+    parents = {t["parentId"] for t in items if t["parentId"]}
+    today = dt.date.today().isoformat()
+    todo = [t for t in items if not t["done"] and t["id"] not in parents and not t.get("hidden")   # private: not for Claude
+            and (a.owner or not t["title"].lower().startswith("owner:"))]
+    # a task the schedule put after a model's reset (no model it may use has room now) isn't offered yet
+    # (docs/orchestration.md → 6): unless it has started
+    waiting = [t for t in todo if WAITS_FOR_MODEL.search((t.get("schedule") or {}).get("note") or "")
+               and not (t.get("schedule") or {}).get("actualStart")]
+    todo = [t for t in todo if t not in waiting]
+
+    def key(t):
+        overdue = bool(t["due"]) and t["due"][:10] < today
+        start = t["schedule"]["earlyStart"] or t["start"] or "~"
+        return (not overdue, not t["schedule"]["critical"], -(t["priority"] or 0), start, t["title"].lower())
+
+    by_id = {t["id"]: t for t in items}
+    for t in sorted(todo, key=key)[: a.n]:
+        path = []
+        p = t["parentId"]
+        while p in by_id:
+            path.insert(0, by_id[p]["title"])
+            p = by_id[p]["parentId"]
+        print(line(t, []) + (f"   ({' / '.join(path)})" if path else ""))
+    if waiting:
+        first = min(waiting, key=lambda t: t["schedule"].get("earlyStart") or "~")
+        print(f"\n{len(waiting)} more wait for a model's usage to reset (the first: {first['title'][:60]} — "
+              f"{WAITS_FOR_MODEL.search(first['schedule']['note']).group(0)})")
+    print("\nWhen you begin one: planner start <id>  (its actual start; finishing early or late then moves what follows)")
+
+
+def cmd_show(a):
+    items = tasks()
+    t = resolve(a.ref, items)
+    if a.json:
+        print(json.dumps(t, indent=1))
+        return
+    by_id = {x["id"]: x for x in items}
+    kids = [x for x in items if x["parentId"] == t["id"]]
+    print(line(t, kids))
+    print(f"id: {t['id']}")
+    if t.get("hidden"):
+        print("private: its title and notes stay off cloud models, so this Claude session doesn't see them "
+              "(the planner app and the local agent do)")
+    path, p = [], t["parentId"]
+    while p in by_id:
+        path.insert(0, by_id[p]["title"])
+        p = by_id[p]["parentId"]
+    if path:
+        print("in: " + " / ".join(path))
+    if t.get("source") or t.get("sourceRef"):
+        print(f"source: {t.get('source') or ''} {t.get('sourceRef') or ''}".rstrip())
+    s = t["schedule"]
+    if s["earlyStart"]:
+        msg = f"schedule: {local(s['earlyStart']):%a %b %d %H:%M} → " + (f"{local(s['earlyFinish']):%a %b %d %H:%M}" if s["earlyFinish"] else "no finish (no length)")
+        if s["lateFinish"]:
+            msg += f", late finish {local(s['lateFinish']):%a %b %d %H:%M}"
+        if s["totalFloatMin"] is not None:
+            f = s["totalFloatMin"]
+            msg += f", float {length_text(f) if f > 0 else '0' if f == 0 else '-' + length_text(-f)}" + (" (critical)" if s["critical"] else "")
+        print(msg)
+    if s.get("actualStart"):
+        msg = f"actual: started {local(s['actualStart']):%a %b %d %H:%M}"
+        if not s.get("actualFinish") and s.get("remainingMin") is not None:
+            msg += f", {length_text(s['remainingMin']) if s['remainingMin'] else 'no time'} left"
+        if t.get("suspendedAt"):
+            msg += f", paused {local(t['suspendedAt']):%a %b %d %H:%M}"
+            if t.get("resumeAt"):
+                msg += f" until {local(t['resumeAt']):%a %b %d %H:%M}"
+        if s.get("actualFinish"):
+            msg += f", finished {local(s['actualFinish']):%a %b %d %H:%M}"
+        print(msg)
+    if s.get("baselineFinish"):
+        v = s.get("finishVarianceMin")
+        slip = "" if v is None else " (on time)" if v == 0 else f" ({length_text(v)} late)" if v > 0 else f" ({length_text(-v)} early)"
+        print(f"baseline: {local(s['baselineStart']):%a %b %d %H:%M} → {local(s['baselineFinish']):%a %b %d %H:%M}{slip}")
+    if s.get("note"):
+        print(f"note: {s['note']}")
+    for l in t["predecessors"]:
+        o = by_id.get(l["id"])
+        print(f"after: {o['title'] if o else l['id']} ({l['kind']}{'+' + length_text(l['lagMin']) if l['lagMin'] else ''})")
+    for x in items:
+        for l in x["predecessors"]:
+            if l["id"] == t["id"]:
+                print(f"before: {x['title']} ({l['kind']})")
+    for k in kids:
+        print("  " + line(k, [x for x in items if x["parentId"] == k["id"]]))
+    m = t.get("milestone")
+    if m and m["waitsOn"]:  # everything the milestone waits on (the tasks linked into it and what they wait on)
+        print(f"waits on: {m['waitsOn']} task(s), {m['done']} done" + (f", {m['critical']} critical" if m["critical"] else ""))
+        for d in sorted((by_id[i] for i in m["drivers"] if i in by_id), key=lambda x: (x["done"], x["schedule"]["earlyFinish"] or "~")):
+            print("  " + line(d, []))
+    if t.get("builds"):  # the system versions its builds produced (sysbuild; regression tracing: sysbuild diff)
+        print("system versions: " + ", ".join(
+            f"{b['generation'] or '-'} {b['result']} ({b['at'][:16].replace('T', ' ')})" for b in t["builds"][-8:]))
+    tok = tokens_line(t["id"])
+    if tok:
+        print(tok)
+    if t.get("description"):
+        print("\n" + t["description"])
+
+
+def usage_cmd(*args):
+    """The usage ledger (bin/usage): token estimates and what work on a task cost. None when it isn't there."""
+    exe = shutil.which("usage") or os.path.expanduser("~/.local/bin/usage")
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r if r.returncode == 0 else None
+
+
+def tokens_line(task_id):
+    """'tokens: est. 200k · predicted ≈120k (60k–300k; how) · used 1.2M in 46 requests' and, for an open task, a
+    'room:' line (the share of each Claude account's windows it would take, against what's left); None with nothing."""
+    r = usage_cmd("predict", task_id, "--json")
+    try:
+        d = json.loads(r.stdout) if r else None
+    except ValueError:
+        d = None
+    if not d:
+        return None
+    k = lambda n: f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(round(n))
+    total, p = d["used"]["total"], d["prediction"]
+    used, est = total["in"] + total["out"], (d.get("estimate") or {}).get("tokens")
+    parts = [f"est. {k(est)}"] if est else []
+    if not d.get("done"):
+        parts.append(f"predicted ≈{k(p['tokens'])} ({k(p['low'])}–{k(p['high'])}; {p['basis']})")
+    if used:
+        kinds = sorted(((n, v["in"] + v["out"]) for n, v in d["used"]["kind"].items()), key=lambda x: -x[1])
+        parts.append(f"used {k(used)}" + (f" ({', '.join(f'{n} {k(v)}' for n, v in kinds)})" if len(kinds) > 1 else "")
+                     + f" in {total['requests']} requests")
+    out = "tokens: " + " · ".join(parts)
+    if not d.get("done"):
+        room, free = [], [x for x in d["shares"] if x["surface"].startswith(("groq:", "gemini:"))]
+        for x in d["shares"]:
+            if not x["surface"].startswith("claude:"):
+                continue
+            name = x["surface"].removeprefix("claude:").replace("desktop:", "").replace("cli:", "CLI ")
+            if not x.get("available", True):
+                room.append(f"{name} out")
+                continue
+            ws = ", ".join(f"{w['need']:g}% of {w['window']}" + (f" ({w['left']:g}% left)" if w["left"] is not None else "")
+                           for w in x["windows"])
+            room.append(f"{name} {ws}" + ("" if x["fits"] else " — doesn't fit"))
+        if free:
+            room.append(f"free cloud fits on {sum(x['fits'] for x in free)} of {len(free)}")
+        out += "\nroom: " + " · ".join(room)
+    return out
+
+
+def set_tokens(task_id, text, by):
+    if text is None:
+        return
+    if not usage_cmd("estimate", task_id, text, "--by", by):
+        print("planner: the token estimate wasn't saved (usage estimate failed; give it like 200k)", file=sys.stderr)
+
+
+def draft_of(t):
+    if t.get("hidden"):
+        raise Fail(f"planner: task {t['id'][:8]} is private: a Claude session can't change it")
+    skip = {"id", "exdates", "done", "createdBy", "predecessors", "schedule", "privateFrom", "hidden"}
+    return {k: v for k, v in t.items() if k not in skip}
+
+
+def apply_options(d, a, items):
+    if getattr(a, "title", None):
+        d["title"] = a.title
+    if a.parent is not None:
+        d["parentId"] = None if a.parent.lower() == "none" else resolve(a.parent, items)["id"]
+    n = notes_of(a)
+    if n is not None:
+        if len(n) > 5000:
+            raise Fail(f"planner: notes are {len(n)} characters; the limit is 5000 (link to a doc for more)")
+        d["description"] = n
+    if a.priority is not None:
+        d["priority"] = priority(a.priority)
+    if a.length is not None:
+        d["durationMin"] = minutes(a.length)
+    if getattr(a, "milestone", False):
+        d["durationMin"] = 0
+    if getattr(a, "no_length", False):
+        d["durationMin"] = None
+    if a.due is not None:
+        d["due"] = None if a.due.lower() == "none" else a.due
+    if a.not_before is not None:
+        if a.not_before.lower() == "none":
+            d["constraintType"], d["constraintDate"] = None, None
+        else:
+            d["constraintType"], d["constraintDate"] = "SNET", a.not_before
+    if getattr(a, "constraint", None) is not None:
+        c = a.constraint
+        if c.lower() == "none":
+            d["constraintType"], d["constraintDate"] = None, None
+        else:
+            kind, _, date = c.partition(":")
+            kind = kind.upper()
+            if kind not in ("SNET", "SNLT", "FNET", "FNLT", "MSO", "MFO", "ALAP") or (kind != "ALAP") != bool(date):
+                raise Fail("planner: --constraint is like SNLT:2026-12-18, FNET:2026-12-18T15:00 or ALAP")
+            d["constraintType"], d["constraintDate"] = kind, date or None
+    if a.pct is not None:
+        d["pctComplete"] = max(0, min(100, a.pct)) / 100
+    if a.assignee:
+        d["assignee"] = "owner" if a.assignee.lower() in ("owner", "me") else a.assignee.lower()
+    if getattr(a, "private", None) is not None:
+        d["private"] = a.private
+    if a.source is not None:
+        d["source"] = a.source
+    if a.source_ref is not None:
+        d["sourceRef"] = a.source_ref
+
+
+def add_links(succ_id, specs, items):
+    for spec in specs or []:
+        ref, kind, lag = after_spec(spec)
+        pred = resolve(ref, items)
+        call("POST", "/api/personal/links", {"predecessor": pred["id"], "successor": succ_id, "kind": kind, "lagMin": lag})
+
+
+def cmd_add(a):
+    items = tasks()
+    d = {"title": a.title_pos, "isTask": True, "allDay": True, "start": None, "end": None, "reminders": [],
+         "priority": 0, "parentId": None, "durationMin": None, "pctComplete": 0,
+         "createdBy": a.by or os.environ.get("PLANNER_AS", "claude")}
+    apply_options(d, a, items)
+    new_id = call("POST", "/api/personal", d).get("id")
+    if not new_id:  # an older server that doesn't return the id
+        new_id = max((t for t in tasks() if t["title"] == d["title"]), key=lambda t: t["id"])["id"]
+    add_links(new_id, a.after, tasks())
+    set_tokens(new_id, a.tokens, d["createdBy"])
+    print(new_id)
+
+
+def cmd_record_build(a):
+    t = resolve(a.ref, tasks())
+    call("POST", f"/api/personal/{t['id']}/builds", {"generation": a.generation, "result": a.result, "job": a.job})
+    print(f"recorded: {t['title']}: {a.result}" + (f" (generation {a.generation})" if a.generation else ""))
+
+
+def cmd_note(a):
+    t = resolve(a.ref, tasks())
+    d = draft_of(t)
+    line_ = f"{dt.date.today():%Y-%m-%d} — {' '.join(a.text).strip()}"
+    notes = (d.get("description") or "").rstrip()
+    d["description"] = f"{notes}\n\n{line_}" if notes else line_
+    if len(d["description"]) > 5000:
+        raise Fail("planner: the notes would go over 5000 characters; shorten them first (planner edit --notes-file)")
+    call("PUT", f"/api/personal/{t['id']}", d)
+    print(f"noted: {t['title']}")
+
+
+def cmd_output(a):
+    """A task's result for the tasks linked after it: a dated notes line "… — Output: TEXT". handoff passes the
+    outputs of a task's predecessors into the brief it delivers (docs/orchestration.md → Outputs)."""
+    a.text = ["Output:", *a.text]
+    cmd_note(a)
+
+
+def cmd_edit(a):
+    items = tasks()
+    t = resolve(a.ref, items)
+    d = draft_of(t)
+    apply_options(d, a, items)
+    call("PUT", f"/api/personal/{t['id']}", d)
+    add_links(t["id"], a.after, items)
+    set_tokens(t["id"], a.tokens, os.environ.get("PLANNER_AS", "claude"))
+    print(line(resolve(t["id"], tasks()), []))
+
+
+def cmd_done(a):
+    t = resolve(a.ref, tasks())
+    body = {"done": not a.undo}
+    if not a.undo and (a.took or a.started):
+        if a.took:
+            started = dt.datetime.now().astimezone() - dt.timedelta(minutes=wall_minutes(a.took))
+        else:
+            started = dt.datetime.fromisoformat(a.started)
+            started = started if started.tzinfo else started.astimezone()
+        body["startedAt"] = started.isoformat()
+    call("POST", f"/api/personal/{t['id']}/done", body)
+    print(("reopened: " if a.undo else "done: ") + t["title"])
+    sched = t["schedule"]
+    if not a.undo and not sched.get("actualStart") and "startedAt" not in body and t.get("durationMin"):
+        print("note: no start was recorded, so it shows with no length. Next time run `planner start` when you begin, "
+              "or pass --took 40m here.", file=sys.stderr)
+
+
+def wall_minutes(text):
+    """Elapsed (clock) time like 40m, 1.5h, 2h30m."""
+    m = re.fullmatch(r"\s*(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+)m)?\s*", text or "")
+    if not m or not (m.group(1) or m.group(2)):
+        sys.exit(f"planner: --took is like 40m, 1.5h or 2h30m, not {text!r}")
+    return round(float(m.group(1) or 0) * 60) + int(m.group(2) or 0)
+
+
+def cmd_path(a):
+    """Walk back from the project's last open task along the driving links (the predecessor with the least float,
+    then the latest finish) to where the chain starts or meets finished work."""
+    items = tasks()
+    root = resolve(a.ref, items)
+    by_id = {t["id"]: t for t in items}
+    kids = {}
+    for t in items:
+        kids.setdefault(t["parentId"], []).append(t)
+    tree, stack = [], [root]
+    while stack:
+        t = stack.pop()
+        tree.append(t)
+        stack.extend(kids.get(t["id"], []))
+    parents = {t["parentId"] for t in items if t["parentId"]}
+    is_open = lambda t: not t["done"] and t["id"] not in parents and t["schedule"]["earlyFinish"]
+    detail = [t for t in tree if is_open(t)]
+    if not detail:
+        sys.exit(f"planner: {root['title']} has nothing scheduled that is still open")
+    flt = lambda t: t["schedule"]["totalFloatMin"] if t["schedule"]["totalFloatMin"] is not None else 10**9
+    node = max(detail, key=lambda t: (t["schedule"]["earlyFinish"], -flt(t)))
+    chain, seen = [], set()
+    while node and node["id"] not in seen:
+        seen.add(node["id"])
+        chain.append(node)
+        preds = [by_id[l["id"]] for l in node["predecessors"] if l["id"] in by_id and is_open(by_id[l["id"]])]
+        node = min(preds, key=lambda t: (flt(t), [-ord(c) for c in t["schedule"]["earlyFinish"]])) if preds else None
+    chain.reverse()
+    last = chain[-1]["schedule"]
+    baselines = [t["schedule"]["baselineFinish"] for t in tree if t["schedule"].get("baselineFinish")]
+    on_path = {t["id"] for t in chain}
+    also = [t for t in detail if t["schedule"]["critical"] and t["id"] not in on_path]
+    step = lambda t: {"id": t["id"], "title": t["title"], "assignee": t.get("assignee", "owner"),
+                      "start": t["schedule"]["earlyStart"], "finish": t["schedule"]["earlyFinish"],
+                      "actualStart": t["schedule"].get("actualStart"), "floatMin": t["schedule"]["totalFloatMin"],
+                      "varianceMin": t["schedule"].get("finishVarianceMin"), "critical": t["schedule"]["critical"],
+                      "note": t["schedule"].get("note")}
+    out = {"project": root["title"], "finish": last["earlyFinish"], "baselineFinish": max(baselines) if baselines else None,
+           "slipMin": last.get("finishVarianceMin"), "path": [step(t) for t in chain],
+           "alsoCritical": [step(t) for t in also]}
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return
+    fmt = lambda iso: f"{local(iso):%a %b %d %H:%M}" if iso else "—"
+    print(f"Critical path of {root['title']}: finishes {fmt(out['finish'])}"
+          + (f", baseline {fmt(out['baselineFinish'])}" if out["baselineFinish"] else ", no baseline"))
+    for t in chain:
+        s = t["schedule"]
+        bits = [f"{fmt(s['earlyStart'])} → {fmt(s['earlyFinish'])}"]
+        if s.get("actualStart"):
+            bits.append(f"started {fmt(s['actualStart'])}")
+        f = s["totalFloatMin"]
+        bits.append("float 0" if not f else f"float {length_text(f) if f > 0 else '-' + length_text(-f)}")
+        v = s.get("finishVarianceMin")
+        if v:
+            bits.append(f"{length_text(abs(v))} {'late' if v > 0 else 'early'}")
+        if t.get("assignee") and t["assignee"] != "owner":
+            bits.append(f"for {t['assignee']}")
+        print(f"  {t['id'][:8]}  {t['title']}   · " + " · ".join(bits) + (f"   ({s['note']})" if s.get("note") else ""))
+    v = out["slipMin"]
+    if v is not None:
+        print(f"Finish against the baseline: {'on time' if v == 0 else length_text(abs(v)) + (' late' if v > 0 else ' early')}")
+    if also:
+        print("Also critical (a parallel path): " + ", ".join(t["title"] for t in also))
+
+
+def cmd_progress(a):
+    t = resolve(a.ref, tasks())
+    if (a.left is None) == (a.pct is None):
+        raise Fail("planner: progress takes --left 40m or --pct N")
+    body = {"remainingMin": minutes(a.left)} if a.left is not None else {"pctComplete": max(0, min(99, a.pct)) / 100}
+    call("POST", f"/api/personal/{t['id']}/progress", body)
+    t = resolve(t["id"], tasks())
+    s = t["schedule"]
+    print(f"progress: {t['title']}: {length_text(s.get('remainingMin') or 0)} left, finishes "
+          f"{local(s['earlyFinish']):%a %b %d %H:%M}" if s.get("earlyFinish") else f"progress: {t['title']}")
+
+
+def cmd_pause(a):
+    t = resolve(a.ref, tasks())
+    body = {}
+    if a.until:
+        u = dt.datetime.fromisoformat(a.until)
+        body["resumeAt"] = (u if u.tzinfo else u.astimezone()).isoformat()
+    call("POST", f"/api/personal/{t['id']}/pause", body)
+    print("paused: " + t["title"] + (f" until {a.until}" if a.until else ""))
+
+
+BUILD_STATUSES = ["queued", "checking", "building", "fixing hashes", "switching", "restarting", "verifying",
+                  "rolling back", "testing", "built", "build failed", "rolled back", "user check"]
+
+
+def cmd_build(a):
+    t = resolve(a.ref, tasks())
+    if a.clear:
+        call("DELETE", f"/api/personal/{t['id']}/build")
+        print("build status cleared: " + t["title"])
+        return
+    if not a.status:
+        sys.exit("planner build: give a STATUS or --clear")
+    body = {"status": a.status, **({"detail": a.detail} if a.detail else {}), **({"job": a.job} if a.job else {})}
+    call("POST", f"/api/personal/{t['id']}/build", body)
+    print(f"{a.status}: {t['title']}")
+
+
+def cmd_resume(a):
+    t = resolve(a.ref, tasks())
+    call("DELETE", f"/api/personal/{t['id']}/pause")
+    print("resumed: " + t["title"])
+
+
+def cmd_start(a):
+    t = resolve(a.ref, tasks())
+    if a.undo:
+        call("DELETE", f"/api/personal/{t['id']}/start")
+        print("not started: " + t["title"])
+        return
+    call("POST", f"/api/personal/{t['id']}/start", {"at": a.at} if a.at else {})
+    print("started: " + t["title"])
+    held_messages(t["id"])
+
+
+def held_messages(task_id):
+    """Messages held in the task's inbox (nobody was on it when they came): the session that starts it reads them now
+    (message inbox --take: they show as read by it). Never fails the command."""
+    try:
+        sid = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+        out = subprocess.run(["message", "inbox", "--task", task_id, "--take", *(["--session", sid] if sid else [])],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if out:
+        print("messages waiting for it:\n" + out)
+
+
+def cmd_link_session(a):
+    t = resolve(a.ref, tasks())
+    link_session(t["id"], clear=a.clear, sid=a.session)
+    print(f"{'unlinked' if a.clear else 'linked'}: session {a.session[:8]} {'from' if a.clear else 'to'} {t['title']}")
+
+
+def cmd_link(a):
+    items = tasks()
+    p, s = resolve(a.pred, items), resolve(a.succ, items)
+    call("POST", "/api/personal/links", {"predecessor": p["id"], "successor": s["id"], "kind": a.kind.upper(),
+                                         "lagMin": minutes(a.lag) if a.lag else 0})
+    print(f"{p['title']} → {s['title']} ({a.kind.upper()})")
+
+
+def cmd_unlink(a):
+    items = tasks()
+    p, s = resolve(a.pred, items), resolve(a.succ, items)
+    call("DELETE", "/api/personal/links", {"predecessor": p["id"], "successor": s["id"]})
+    print(f"unlinked {p['title']} → {s['title']}")
+
+
+def change_line(c):
+    when = local(c["at"])
+    mark = "  (undone)" if c.get("undoneBy") else ""
+    what = c["action"] if c["action"] != "undo" else f"undo of {c['undoOf'][:8]}"
+    title = f'"{c["title"]}": ' if c.get("title") and c["action"] not in ("create", "delete") else ""
+    return f"{c['id'][:8]}  {when:%a %b %d %H:%M}  {c['actor']:<8} {what:<9} {title}{c.get('summary') or ''}{mark}"
+
+
+def cmd_log(a):
+    q = f"?limit={500 if a.of else max(1, min(a.n, 500))}"
+    if a.ref:
+        q += "&item=" + resolve(a.ref, tasks())["id"]
+    out = call("GET", "/api/personal/changes" + q)["changes"]
+    if hiding():
+        if not PRIVATE:
+            tasks()
+        for c in out:
+            if c.get("itemId") in PRIVATE:
+                c.update(title=HIDDEN_TITLE, summary="(private)")
+    if a.of:
+        out = [c for c in out if c["actor"] == a.of][:max(1, a.n)]
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return
+    if not out:
+        print("no changes recorded yet")
+    for c in out:
+        print(change_line(c))
+
+
+def cmd_undo(a):
+    r = call("POST", f"/api/personal/changes/{a.change.strip().lower()}/undo", {})
+    print("undone: " + change_line(r["change"]))
+
+
+def cmd_rm(a):
+    items = tasks()
+    t = resolve(a.ref, items)
+    if any(x["parentId"] == t["id"] for x in items):
+        raise Fail(f"planner: {t['title']!r} has subtasks; remove or move them first")
+    call("DELETE", f"/api/personal/{t['id']}")
+    print("removed: " + t["title"])
+
+
+# --- events ----------------------------------------------------------------------------------------------------
+# An event is the same row as a task without the task facet (isTask false): a start and end (or whole days), a place,
+# a repeat and reminders, no done state and no place in the schedule. Same API, same change log and undo.
+
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+REPEATS = ("daily", "weekly", "monthly", "yearly", "weekdays")
+
+
+def events():
+    return [s for s in all_series() if not s["isTask"]]
+
+
+def clock(text):
+    """'10', '10:30', '9am', '3:15pm', '15:00' → (hour, minute), else None."""
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text.strip().lower())
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2) or 0)
+    if m.group(3):
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if m.group(3) == "pm" else 0)
+    return (h, mi) if h < 24 and mi < 60 else None
+
+
+def day_of(text, today=None):
+    """'today', 'tomorrow', 'mon'…'sun' (the next one, today counting), 'YYYY-MM-DD', 'dec 21' → a date, else None."""
+    today = today or dt.date.today()
+    t = text.strip().lower()
+    if t in ("today", "tonight"):
+        return today
+    if t == "tomorrow":
+        return today + dt.timedelta(days=1)
+    for i, d in enumerate(DAYS):
+        if t[:3] == d and (len(t) == 3 or d.startswith(t[:3]) and t.isalpha()):
+            return today + dt.timedelta(days=(i - today.weekday()) % 7)
+    try:
+        return dt.date.fromisoformat(t)
+    except ValueError:
+        pass
+    for fmt in ("%b %d", "%d %b", "%B %d", "%d %B"):
+        try:
+            d = dt.datetime.strptime(f"{t} {today.year}", fmt + " %Y").date()
+            return d if d >= today - dt.timedelta(days=7) else d.replace(year=today.year + 1)
+        except ValueError:
+            continue
+    return None
+
+
+def when(text, today=None):
+    """--at: a day ('today', 'fri', '2026-12-21', 'dec 21'), a time ('10:30', '3pm': today), or both
+    ('fri 10:00', '2026-12-21T10:00', 'tomorrow 9am') → (date, (h, m) or None for all day)."""
+    t = text.strip().replace("T", " ") if re.match(r"\d{4}-\d{2}-\d{2}T", text.strip()) else text.strip()
+    if (c := clock(t)) is not None:
+        return (today or dt.date.today()), c
+    words = t.split()
+    for cut in range(len(words), 0, -1):
+        d = day_of(" ".join(words[:cut]), today)
+        if d:
+            rest = " ".join(words[cut:]).removeprefix("at ").strip()
+            if not rest:
+                return d, None
+            c = clock(rest)
+            if c is None:
+                break
+            return d, c
+    raise Fail(f"planner: {text!r} isn't a time: try 'fri 10:00', 'tomorrow 3pm', '2026-12-21 09:30' or a day for all day")
+
+
+def span(text):
+    """--for: clock time, not working time: 30m, 1h, 1.5h, 2d (days)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([dhm])", text.strip().lower())
+    if not m:
+        raise Fail(f"planner: {text!r} isn't a length (30m, 1h, 1.5h, 2d)")
+    return dt.timedelta(minutes=float(m.group(1)) * {"d": 1440, "h": 60, "m": 1}[m.group(2)])
+
+
+def reminder(text):
+    m = re.fullmatch(r"(\d+)\s*([dhm]?)", text.strip().lower())
+    if not m:
+        raise Fail(f"planner: {text!r} isn't a reminder (15m, 1h, 1d before; or none)")
+    return int(m.group(1)) * {"d": 1440, "h": 60, "m": 1, "": 1}[m.group(2)]
+
+
+def repeat_of(text, until):
+    t = text.strip().lower()
+    if t == "none":
+        return None
+    if t == "weekdays":
+        r = {"freq": "weekly", "interval": 1, "byDay": ["MO", "TU", "WE", "TH", "FR"]}
+    else:
+        m = re.fullmatch(r"(?:every (\d+) )?(daily|weekly|monthly|yearly|days|weeks|months|years)(?::([a-z,]+))?", t)
+        if not m:
+            raise Fail(f"planner: --repeat is {', '.join(REPEATS)}, 'every 2 weeks' or weekly:mon,wed")
+        freq = {"days": "daily", "weeks": "weekly", "months": "monthly", "years": "yearly"}.get(m.group(2), m.group(2))
+        r = {"freq": freq, "interval": int(m.group(1) or 1)}
+        if m.group(3):
+            if freq != "weekly":
+                raise Fail("planner: days of the week go with weekly (weekly:mon,wed)")
+            r["byDay"] = [d[:2].upper() for d in m.group(3).split(",") if d[:3] in DAYS]
+    if until:
+        d = day_of(until)
+        if not d:
+            raise Fail(f"planner: --until {until!r} isn't a day")
+        r["until"] = d.isoformat()
+    return r
+
+
+def place_event(d, at, length):
+    """Set the start and end of an event draft from --at / --for (keeping what isn't given)."""
+    if at is not None and length is None and d.get("start") and d.get("end"):
+        # moved: keep its length (an all-day event its days, a timed one its time)
+        if d.get("allDay"):
+            days = (dt.date.fromisoformat(d["end"][:10]) - dt.date.fromisoformat(d["start"][:10])).days + 1
+            length = dt.timedelta(days=days)
+        else:
+            length = dt.datetime.fromisoformat(d["end"]) - dt.datetime.fromisoformat(d["start"])
+            if when(at)[1] is None:
+                length = None   # a timed event moved to a whole day: one day
+    if at is not None:
+        day, c = when(at)
+        if c is None:
+            d["allDay"], d["start"] = True, day.isoformat()
+            days = max(1, round(length.total_seconds() / 86400)) if length else 1
+            d["end"] = (day + dt.timedelta(days=days - 1)).isoformat()
+        else:
+            start = dt.datetime.combine(day, dt.time(*c))
+            d["allDay"], d["start"] = False, start.strftime("%Y-%m-%dT%H:%M")
+            d["end"] = (start + (length or dt.timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M")
+    elif length is not None:
+        if not d.get("start"):
+            raise Fail("planner: --for needs a start (--at)")
+        if d["allDay"]:
+            day = dt.date.fromisoformat(d["start"][:10])
+            d["end"] = (day + dt.timedelta(days=max(1, round(length.total_seconds() / 86400)) - 1)).isoformat()
+        else:
+            d["end"] = (dt.datetime.fromisoformat(d["start"]) + length).strftime("%Y-%m-%dT%H:%M")
+
+
+def event_opts(d, a):
+    if getattr(a, "title", None):
+        d["title"] = a.title
+    place_event(d, a.at, span(a.length) if a.length else None)
+    if a.where is not None:
+        d["location"] = None if a.where.lower() == "none" else a.where
+    n = notes_of(a)
+    if n is not None:
+        d["description"] = n
+    if a.repeat is not None:
+        d["repeat"] = repeat_of(a.repeat, a.until)
+    elif a.until is not None:
+        if not d.get("repeat"):
+            raise Fail("planner: --until goes with a repeat")
+        d["repeat"] = {**d["repeat"], "until": repeat_of("daily", a.until)["until"]}
+        d["repeat"].pop("count", None)
+    if a.remind:
+        d["reminders"] = [] if a.remind == ["none"] else sorted({reminder(x) for x in a.remind})[:5]
+
+
+def event_line(e):
+    """id, when, title, place, repeat: one line."""
+    if e.get("allDay"):
+        a, b = dt.date.fromisoformat(e["start"][:10]), dt.date.fromisoformat((e.get("end") or e["start"])[:10])
+        at = f"{a:%a %b %d}" + (f" → {b:%a %b %d}" if b != a else "") + " (all day)"
+    elif e.get("start"):
+        a = dt.datetime.fromisoformat(e["start"])
+        b = dt.datetime.fromisoformat(e["end"]) if e.get("end") else None
+        at = f"{a:%a %b %d %H:%M}" + (f"–{b:%H:%M}" if b and b.date() == a.date() else f" → {b:%a %b %d %H:%M}" if b else "")
+    else:
+        at = "no date"
+    bits = [at]
+    if e.get("location"):
+        bits.append(f"@ {e['location']}")
+    r = e.get("repeat")
+    if r:
+        every = {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"}[r["freq"]]
+        bits.append(("every " + (f"{r['interval']} {every}s" if r.get("interval", 1) > 1 else every))
+                    + (f" on {','.join(x.lower() for x in r['byDay'])}" if r.get("byDay") else "")
+                    + (f" until {r['until']}" if r.get("until") else ""))
+    if e.get("reminders"):
+        bits.append("remind " + ", ".join(length_text(m) if m < 1440 or m % 1440 else f"{m // 1440}d" for m in e["reminders"]) + " before")
+    return f"event:{e['id'][:8]}  {e['title']}   · " + " · ".join(bits)
+
+
+def cmd_event(a):
+    if a.ecmd == "add":
+        if not a.at:
+            raise Fail("planner: an event needs --at (a task is planner add)")
+        d = {"title": a.title_pos, "description": None, "location": None, "color": "chart-1", "allDay": False,
+             "start": None, "end": None, "timezone": local_zone(), "repeat": None, "reminders": [15],
+             "isTask": False, "due": None, "priority": 0, "parentId": None, "position": None, "durationMin": None,
+             "pctComplete": 0, "constraintType": None, "constraintDate": None,
+             "createdBy": a.by or os.environ.get("PLANNER_AS", "claude")}
+        event_opts(d, a)
+        if d["allDay"] and not a.remind:
+            d["reminders"] = []
+        new_id = call("POST", "/api/personal", d).get("id")
+        e = next((x for x in events() if x["id"] == new_id), None) if new_id else None
+        print(new_id or "")
+        if e:
+            print(event_line(e))
+        return
+    items = events()
+    e = resolve(a.ref, items)
+    if a.ecmd == "rm":
+        call("DELETE", f"/api/personal/{e['id']}")
+        print("removed: " + e["title"])
+        return
+    d = draft_of(e)
+    event_opts(d, a)
+    call("PUT", f"/api/personal/{e['id']}", d)
+    print(event_line(next(x for x in events() if x["id"] == e["id"])))
+
+
+def local_zone():
+    try:
+        return os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+    except IndexError:
+        return "America/Los_Angeles"
+
+
+def cmd_agenda(a):
+    week = (a.day or "").lower() in ("week", "this week")
+    start = dt.date.today() if week else day_of(a.day or "today")
+    if not start:
+        raise Fail(f"planner: {a.day!r} isn't a day")
+    days = 7 if week else a.days
+    end = start + dt.timedelta(days=days - 1)
+    r = call("GET", f"/api/personal/events?from={start}&to={end}")
+    series = {s["id"]: s for s in note_private(r["series"])}
+    rows = []
+    for ev in r["events"]:
+        m = ev.get("meta") or {}
+        s = series.get(m.get("seriesId"), {})
+        if m.get("kind") == "due":
+            if s.get("done"):
+                continue
+            kind = "due"
+        elif m.get("isTask"):
+            if m.get("done") or not a.tasks:
+                continue
+            kind = "task"
+        else:
+            kind = "event"
+        if s.get("hidden"):
+            ev = {**ev, "title": HIDDEN_TITLE, "location": None}
+        rows.append((ev, kind, s))
+    if a.json:
+        print(json.dumps([{"kind": k, "id": (s.get("id") or ev["meta"]["seriesId"]), "title": ev["title"], "start": ev["start"],
+                           "end": ev["end"], "allDay": ev["allDay"], "location": ev.get("location")} for ev, k, s in rows], indent=1))
+        return
+    by_day = {}
+    for ev, kind, s in rows:
+        by_day.setdefault(ev["start"][:10], []).append((ev, kind, s))
+    if not by_day:
+        print(f"nothing on {start:%a %b %d}" + (f" – {end:%a %b %d}" if days > 1 else ""))
+        return
+    for day in sorted(by_day):
+        print(f"{dt.date.fromisoformat(day):%a %b %d}")
+        for ev, kind, s in sorted(by_day[day], key=lambda x: (not x[0]["allDay"], x[0]["start"])):
+            if ev["allDay"]:
+                t = "all day    "
+            else:
+                a_, b_ = dt.datetime.fromisoformat(ev["start"]).astimezone(), dt.datetime.fromisoformat(ev["end"]).astimezone()
+                t = f"{a_:%H:%M}–{b_:%H:%M}" if b_.date() == a_.date() else f"{a_:%H:%M} → {b_:%a %H:%M}"
+            tag = {"due": "  (task due)", "task": "  (task)"}.get(kind, "")
+            place = f"  @ {ev['location']}" if ev.get("location") else ""
+            print(f"  {'task' if kind in ('due', 'task') else 'event'}:{(s.get('id') or ev['meta']['seriesId'])[:8]}  {t}  {ev['title']}{place}{tag}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="planner", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("ls"); p.add_argument("ref", nargs="*"); p.add_argument("--all", action="store_true"); p.add_argument("--json", action="store_true"); p.add_argument("--status", nargs="+"); p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("next"); p.add_argument("-n", type=int, default=10); p.add_argument("--owner", action="store_true"); p.set_defaults(fn=cmd_next)
+    p = sub.add_parser("show"); p.add_argument("ref", nargs="+"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_show)
+    p = sub.add_parser("path"); p.add_argument("ref", nargs="+"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_path)
+
+    def opts(p, editing):
+        p.add_argument("--parent"); p.add_argument("--notes"); p.add_argument("--notes-file")
+        p.add_argument("--milestone", action="store_true")
+        p.add_argument("--priority"); p.add_argument("--length"); p.add_argument("--due"); p.add_argument("--not-before"); p.add_argument("--constraint")
+        p.add_argument("--after", action="append"); p.add_argument("--pct", type=float)
+        p.add_argument("--source"); p.add_argument("--source-ref"); p.add_argument("--assignee"); p.add_argument("--tokens")
+        p.add_argument("--private", action="store_true", default=None); p.add_argument("--no-private", dest="private", action="store_false")
+        if editing:
+            p.add_argument("--title"); p.add_argument("--no-length", action="store_true")
+        else:
+            p.add_argument("--by")
+
+    p = sub.add_parser("add"); p.add_argument("title_pos", metavar="TITLE"); opts(p, False); p.set_defaults(fn=cmd_add)
+    p = sub.add_parser("edit"); p.add_argument("ref"); opts(p, True); p.set_defaults(fn=cmd_edit)
+    p = sub.add_parser("done"); p.add_argument("ref"); p.add_argument("--undo", action="store_true"); p.add_argument("--took", help="how long it took, e.g. 40m"); p.add_argument("--started", help="YYYY-MM-DDTHH:MM, local time"); p.set_defaults(fn=cmd_done)
+    p = sub.add_parser("progress"); p.add_argument("ref"); p.add_argument("--left"); p.add_argument("--pct", type=float); p.set_defaults(fn=cmd_progress)
+    p = sub.add_parser("record-build"); p.add_argument("ref"); p.add_argument("--generation", type=int)
+    p.add_argument("--result", required=True, choices=["built", "done", "user check", "build failed", "rolled back"])
+    p.add_argument("--job"); p.set_defaults(fn=cmd_record_build)
+    p = sub.add_parser("note"); p.add_argument("ref"); p.add_argument("text", nargs="+"); p.set_defaults(fn=cmd_note)
+    p = sub.add_parser("output"); p.add_argument("ref"); p.add_argument("text", nargs="+"); p.set_defaults(fn=cmd_output)
+    p = sub.add_parser("build"); p.add_argument("ref"); p.add_argument("status", nargs="?", choices=BUILD_STATUSES)
+    p.add_argument("--detail"); p.add_argument("--job"); p.add_argument("--clear", action="store_true"); p.set_defaults(fn=cmd_build)
+    p = sub.add_parser("pause"); p.add_argument("ref"); p.add_argument("--until", help="YYYY-MM-DDTHH:MM, local time"); p.set_defaults(fn=cmd_pause)
+    p = sub.add_parser("resume"); p.add_argument("ref"); p.set_defaults(fn=cmd_resume)
+    p = sub.add_parser("link-session"); p.add_argument("ref"); p.add_argument("session"); p.add_argument("--clear", action="store_true"); p.set_defaults(fn=cmd_link_session)
+    p = sub.add_parser("start"); p.add_argument("ref"); p.add_argument("--at", help="YYYY-MM-DDTHH:MM, local time"); p.add_argument("--undo", action="store_true"); p.set_defaults(fn=cmd_start)
+    p = sub.add_parser("link"); p.add_argument("pred"); p.add_argument("succ"); p.add_argument("--kind", default="FS", choices=["FS", "SS", "FF", "SF", "fs", "ss", "ff", "sf"]); p.add_argument("--lag"); p.set_defaults(fn=cmd_link)
+    p = sub.add_parser("unlink"); p.add_argument("pred"); p.add_argument("succ"); p.set_defaults(fn=cmd_unlink)
+    p = sub.add_parser("rm"); p.add_argument("ref"); p.set_defaults(fn=cmd_rm)
+    p = sub.add_parser("log"); p.add_argument("ref", nargs="?"); p.add_argument("-n", type=int, default=20); p.add_argument("--of"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_log)
+    p = sub.add_parser("undo"); p.add_argument("change"); p.set_defaults(fn=cmd_undo)
+
+    def event_args(p, editing):
+        p.add_argument("--at", help="when: 'fri 10:00', 'tomorrow 3pm', '2026-12-21 09:30', or a day for all day")
+        p.add_argument("--for", dest="length", help="how long: 30m, 1h, 2d (default 1h; all day: 1 day)")
+        p.add_argument("--where"); p.add_argument("--notes"); p.add_argument("--notes-file")
+        p.add_argument("--repeat", help="daily, weekly, monthly, yearly, weekdays, 'every 2 weeks', weekly:mon,wed, none")
+        p.add_argument("--until", help="the last day it repeats")
+        p.add_argument("--remind", action="append", help="before the start: 15m, 1h, 1d (repeatable; none = no reminder)")
+        if editing:
+            p.add_argument("--title")
+        else:
+            p.add_argument("--by")
+    p = sub.add_parser("event"); ev = p.add_subparsers(dest="ecmd", required=True); p.set_defaults(fn=cmd_event)
+    q = ev.add_parser("add"); q.add_argument("title_pos", metavar="TITLE"); event_args(q, False)
+    q = ev.add_parser("edit"); q.add_argument("ref"); event_args(q, True)
+    q = ev.add_parser("rm"); q.add_argument("ref")
+    p = sub.add_parser("agenda"); p.add_argument("day", nargs="?", help="today (default), tomorrow, fri, 2026-12-21, week")
+    p.add_argument("--days", type=int, default=1); p.add_argument("--tasks", action="store_true", help="also scheduled tasks (deadlines always show)")
+    p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_agenda)
+
+    a = ap.parse_args()
+    if isinstance(getattr(a, "ref", None), list):  # ls/show/path: REF may be several words of a title, unquoted
+        global LOOSE
+        a.ref, LOOSE = " ".join(a.ref) or None, True
+    rec = None
+    if os.environ.get("AGENTD_LOCAL_ONLY_FILE") and not HIDE_PRIVATE:
+        rec = sys.stdout = Recorder(sys.stdout)
+        # only this process decides: a child (usage → planner ls --json) sees every task, and what of its output is
+        # shown passes through here anyway
+        FLAG[0] = os.environ.pop("AGENTD_LOCAL_ONLY_FILE")
+        try:
+            REVEAL[0] = names_private(a)
+        except Exception:   # noqa: BLE001 — when in doubt, show it and keep it local
+            REVEAL[0] = True
+        PRIVATE.clear()
+    try:
+        a.fn(a)
+        if NAMED and (a.cmd in LINK_VERBS or (a.cmd == "done" and not a.undo)):
+            link_session(NAMED, clear=a.cmd == "done")
+    except Fail as e:
+        print(e, file=sys.stderr)
+        if rec:
+            flag_local_only("".join(rec.text) + str(e))   # an error can quote titles ("matches 2 tasks")
+        sys.exit(1)
+    if rec:
+        flag_local_only("".join(rec.text))
+
+
+if __name__ == "__main__":
+    main()

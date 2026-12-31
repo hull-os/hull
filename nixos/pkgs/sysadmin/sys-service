@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""sys-service — a background service's state, logs, and start / stop / restart (yours or the system's).
+
+    sys-service list                 failed and running services (yours, then the system's)
+    sys-service status NAME          is it running, since when, recent log lines
+    sys-service status NAME --json   the same as data: state, since, pid, memory, last log lines (the agent's card)
+    sys-service logs NAME [N]        its last N log lines (default 50)
+    sys-service start|stop|restart NAME [--dry-run]
+NAME is found among your own services first, then the system's. Turning a service on or off for good is NixOS
+configuration (configuration.nix), not this. Never stopped from here: agentd, agentd-root, sysbuildd, dbus, systemd's
+own. A system service needs root: through agentd-root.
+
+tier: apply
+tier read: list, status, logs, --dry-run, --json
+undo stop: sys-service start {2}
+undo start: sys-service stop {2}
+undo restart: -
+dry-run: sys-service --dry-run {args}
+see: docs/system-admin.md
+card status: service
+card start, stop, restart: action service
+"""
+import json
+import os
+from datetime import datetime
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sysadmin as sa  # noqa: E402
+
+PROTECTED = re.compile(r"^(agentd|agentd-root|sysbuildd|dbus|dbus-broker|systemd-.*|user@\d+|init)(\.service)?$")
+
+
+def scope(name):
+    """--user or --system: where the unit is defined (yours first)."""
+    for s in ("--user", "--system"):
+        if subprocess.run(["systemctl", s, "cat", name], capture_output=True).returncode == 0:
+            return s
+    raise sa.Refused(f"no service {name!r} (sys-service list)")
+
+
+STATES = {"active": "running", "reloading": "running", "activating": "starting", "deactivating": "stopping", "failed": "failed"}
+
+
+def status_json(name, s, lines=8):
+    """A service as data: its state in the card's words, since when (ISO), pid, memory, its last log lines."""
+    keys = ["Id", "Description", "ActiveState", "StateChangeTimestamp", "MainPID", "MemoryCurrent"]
+    out = subprocess.run(["systemctl", s, "show", "--timestamp=unix", "-p", ",".join(keys), name],
+                         capture_output=True, text=True, check=True).stdout
+    p = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    unit = {"name": re.sub(r"\.service$", "", p.get("Id") or name), "scope": s[2:],
+            "state": STATES.get(p.get("ActiveState", ""), "stopped")}
+    if p.get("Description"):
+        unit["description"] = p["Description"]
+    if (t := p.get("StateChangeTimestamp", "")).startswith("@"):
+        unit["since"] = datetime.fromtimestamp(int(t[1:])).astimezone().isoformat(timespec="seconds")
+    if p.get("MainPID", "0").isdigit() and int(p["MainPID"]) > 0:
+        unit["pid"] = int(p["MainPID"])
+    if p.get("MemoryCurrent", "").isdigit():
+        unit["memory"] = int(p["MemoryCurrent"])
+    logs = []
+    j = subprocess.run(["journalctl", s, "-u", name, "-n", str(lines), "-o", "json", "--no-pager"], capture_output=True, text=True)
+    for line in j.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("MESSAGE")
+        if isinstance(msg, list):   # bytes that weren't text
+            msg = bytes(msg).decode("utf-8", "replace")
+        if not isinstance(msg, str):
+            continue
+        log = {"text": msg[:500]}
+        if str(e.get("__REALTIME_TIMESTAMP", "")).isdigit():
+            log["at"] = datetime.fromtimestamp(int(e["__REALTIME_TIMESTAMP"]) / 1e6).astimezone().isoformat(timespec="seconds")
+        pri = str(e.get("PRIORITY", "6"))
+        if pri.isdigit() and int(pri) <= 3:
+            log["level"] = "error"
+        elif pri == "4":
+            log["level"] = "warn"
+        logs.append(log)
+    unit["logs"] = logs
+    unit["canRestart"] = not PROTECTED.match(name)
+    return unit
+
+
+def run(args):
+    if not args or args[0] == "list":
+        for s in ("--user", "--system"):
+            print(f"# {s[2:]}")
+            subprocess.run(["systemctl", s, "--no-pager", "--plain", "--no-legend", "list-units", "--type=service",
+                            "--state=failed,running"])
+        return 0
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if len(args) < 2 or args[0] not in ("status", "logs", "start", "stop", "restart"):
+        raise sa.Refused("usage: sys-service list | status|logs|start|stop|restart NAME")
+    verb, name = args[0], args[1]
+    if not re.fullmatch(r"[A-Za-z0-9@._:-]+", name):
+        raise sa.Refused(f"{name!r} isn't a service name")
+    if verb in ("start", "stop", "restart") and PROTECTED.match(name):
+        raise sa.Refused(f"{name} is one the agent's own safety depends on: not stopped or restarted from here")
+    s = scope(name)
+    if verb == "status" and "--json" in args:
+        print(json.dumps(status_json(name, s), ensure_ascii=False))
+        return 0
+    if verb == "status":
+        return subprocess.run(["systemctl", s, "--no-pager", "status", name]).returncode
+    if verb == "logs":
+        n = args[2] if len(args) > 2 and args[2].isdigit() else "50"
+        return subprocess.run(["journalctl", s, "-u", name, "-n", n, "--no-pager"]).returncode
+    argv = ["systemctl", s, verb, name]
+    state = subprocess.run(["systemctl", s, "is-active", name], capture_output=True, text=True).stdout.strip()
+    print(f"sys-service: {verb} {'your' if s == '--user' else 'the system'} service {name} (now {state})")
+    print("  runs: " + " ".join(argv))
+    if dry:
+        print("  (dry run: nothing changed)")
+        return 0
+    return sa.run_plan([(argv, None)], root_needed=s == "--system")
+
+
+sa.main(run)

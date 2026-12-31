@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""ref — look up a thing the desktop names by id (`task:5b54b2db`, `model:claude:cli:ACCOUNT`…) and open it in its app.
+
+  ref show KIND:ID [--json]   the thing's record as its source gives it (the apps' RefProvider turns it into what a chip
+                              and its hover card draw: @chris/ui `refDataFromRecord`). Prints
+                              {"kind", "id", "title", "record"}; "record" is null when it can't be found (exit 1)
+  ref open KIND:ID            open it where it lives: a task / project / event in the planner (the Gantt at it),
+                              a model in Settings → Usage, a build / generation / commit in Settings → System,
+                              a video (a Studio project) in Studio at that project, a repo's folder in the file manager,
+                              a window brought to the front (its workspace, its tab), a job's posting in the browser,
+                              a file in the file manager, a session where it runs (an Assistant
+                              conversation in the Assistant, a thread in its terminal; a Claude desktop session can't
+                              be brought up from outside: its resume command is printed)
+  ref kinds                   the kinds and where each is looked up
+
+Kinds and their source (all read only; nothing here changes anything):
+  task, project  planner show --json (a project: with its children)      event       the planner's local API (:8770)
+  model          usage now --json (a usage surface: claude:cli:ACCOUNT, local:qwen3:8b, groq:openai/gpt-oss-120b)
+  build          sysbuild log --json (a job id)                           generation  sysbuild generations --json
+  commit         git show (id: repo@sha, repo = a checkout in ~/system, ~/src or ~/GitHub; or a bare sha in ~/system)
+  service        systemctl show (user units first, then system)           file, media stat (the id is the absolute path)
+  session        sessions show --json (a Claude transcript uuid, `thread:ACCOUNT`, an Assistant conversation id, a coding job id)
+  message        message show --json (a message in the inbox: who sent it, to what, whether it is queued, held or delivered)
+  video          studio show --json (a Studio project: format, song, clips, open notes, its last render)
+  repo           repos show --json (a git checkout by folder name, `system` = ~/system: branch, uncommitted, last commits)
+  window         ui-window list --json (an open window by its 0xADDRESS: app, title, workspace, tab strip; gone once closed)
+  job            jobsearch show --json (a Job Search lead by its id, company/slug: status, fit, dates, what waits, the posting)
+tier: read
+tier do: open
+run-by: the apps (planner, Assistant, Settings) through their RefProvider
+see: docs/ui-library.md → Shared React components
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts: ~/.config/hull/accounts.toml
+# a service starts this with a bare PATH (no python3 for the other commands' #! lines): this interpreter's own directory,
+# the system's and ~/.local/bin go on it, so `planner`, `usage` and `sysbuild` run
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(Path(sys.executable).parent), "/run/current-system/sw/bin", str(HOME / ".local/bin")])
+PLANNER_API = os.environ.get("PLANNER_URL", "http://127.0.0.1:8770")
+KINDS = {
+    "task": "planner show --json", "project": "planner show --json (+ its children)", "event": "the planner's local API",
+    "model": "usage now --json", "build": "sysbuild log --json", "generation": "sysbuild generations --json",
+    "commit": "git show", "service": "systemctl show", "file": "stat", "media": "stat", "session": "sessions show --json",
+    "message": "message show --json", "video": "studio show --json",
+    "repo": "repos show --json", "window": "ui-window list --json", "job": "jobsearch show --json",
+}
+
+
+def run(*argv: str, timeout: int = 20) -> str | None:
+    """A command's output, or None when it failed (a lookup that finds nothing is not an error)."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def run_json(*argv: str):
+    out = run(*argv)
+    try:
+        return json.loads(out) if out else None
+    except ValueError:
+        return None
+
+
+def api(path: str):
+    try:
+        with urllib.request.urlopen(f"{PLANNER_API}{path}", timeout=5) as r:
+            return json.load(r)
+    except (OSError, ValueError):
+        return None
+
+
+# ---- lookups: each returns (title, record) or None ----
+
+def task(id_: str):
+    rec = run_json("planner", "show", "--json", id_)
+    if isinstance(rec, list):
+        rec = rec[0] if rec else None
+    if not rec:
+        return None
+    return rec["title"], {**rec, "run": live_run(rec["id"]), "messages": waiting_messages(rec["id"])}
+
+
+def waiting_messages(task_id: str) -> int:
+    """How many messages wait (queued or held) for this task: sent to it, or sent about it (bin/message)."""
+    got = run_json("message", "ls", "--json")
+    return sum(1 for m in got or [] if m.get("state") in ("held", "queued")
+               and (m.get("to", "").startswith("task:") and task_id.startswith(m["to"][5:]) or (m.get("task") and task_id.startswith(m["task"][:8]))))
+
+
+def live_run(task_id: str):
+    """The agent session working this task right now (from `sessions ls`), as the hover card's "On it" line."""
+    got = run_json("sessions", "ls", "--live", "--minutes", "30", "--json")
+    mine = [s for s in (got or {}).get("sessions", []) if s.get("task") and task_id.startswith(s["task"]) and s.get("state") in ("working", "waiting")]
+    if not mine:
+        return None
+    s = max(mine, key=lambda x: (x["state"] == "working", x.get("lastAt") or ""))
+    return {k: s.get(k) for k in ("model", "account", "surface", "state", "since", "lastAt", "activity")} | {"session": s["id"]}
+
+
+def project(id_: str):
+    found = task(id_)
+    if not found:
+        return None
+    title, rec = found
+    every = run_json("planner", "ls", "--all", "--json") or []
+    kids = [t for t in every if t.get("parentId") == rec["id"]]
+    return title, {**rec, "children": kids}
+
+
+def event(id_: str):
+    today = datetime.now().date().isoformat()
+    got = api(f"/api/personal/events?from={today}&to={today}")  # every series comes back, whatever the range
+    for s in (got or {}).get("series", []):
+        if s.get("id", "").startswith(id_) and not s.get("isTask"):
+            return s["title"], s
+    return None
+
+
+def model(id_: str):
+    now = run_json("usage", "now", "--json") or {}
+    for s in now.get("surfaces", []):
+        if s["surface"] == id_:
+            return id_, s
+    # a model id with no surface of its own (claude-opus-5-5): the surfaces that serve it, when named
+    return None
+
+
+def build(id_: str):
+    for j in run_json("sysbuild", "log", "--json") or []:
+        if j["id"].startswith(id_):
+            why = next((q.get("why") for q in j.get("requests", []) if q.get("why")), None)
+            return why or f"Build {j['id']}", j
+    return None
+
+
+def generation(id_: str):
+    for g in run_json("sysbuild", "generations", "--json") or []:
+        if str(g.get("number")) == id_:
+            return f"Version {g['number']}", g
+    return None
+
+
+def repo_dir(name: str | None) -> Path | None:
+    if not name or name == "system":
+        return HOME / "system"
+    for base in (HOME / "src", HOME / "GitHub"):
+        if (base / name / ".git").exists():
+            return base / name
+    return None
+
+
+def commit(id_: str):
+    repo, _, sha = id_.rpartition("@")
+    d = repo_dir(repo or None)
+    if not d or not re.fullmatch(r"[0-9a-f]{4,40}", sha):
+        return None
+    out = run("git", "-C", str(d), "show", "-s", "--format=%H%x1f%an%x1f%aI%x1f%s%x1f%b", sha)
+    if not out:
+        return None
+    full, author, at, subject, body = (out.rstrip("\n").split("\x1f") + [""] * 5)[:5]
+    return subject, {"sha": full, "repo": repo or "system", "subject": subject, "author": author, "date": at, "body": body.strip()}
+
+
+def service(id_: str):
+    unit = id_ if "." in id_ else f"{id_}.service"
+    for scope in ("user", "system"):
+        argv = ["systemctl", *(["--user"] if scope == "user" else []), "show", unit, "-p",
+                "LoadState,ActiveState,SubState,Description,MainPID,MemoryCurrent,ActiveEnterTimestamp"]
+        out = run(*argv)
+        if not out:
+            continue
+        p = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        if p.get("LoadState") != "loaded":
+            continue
+        return id_, {"name": id_.removesuffix(".service"), "scope": scope, "description": p.get("Description"), "active": p.get("ActiveState"),
+                     "sub": p.get("SubState"), "pid": int(p["MainPID"]) if p.get("MainPID", "0") not in ("0", "") else None,
+                     "memory": int(p["MemoryCurrent"]) if p.get("MemoryCurrent", "").isdigit() else None, "since": p.get("ActiveEnterTimestamp") or None}
+    return None
+
+
+def session(id_: str):
+    rec = run_json("sessions", "show", "--json", id_)
+    return ((rec.get("title") or rec["id"]), rec) if isinstance(rec, dict) and rec.get("id") else None
+
+
+def message(id_: str):
+    rec = run_json("message", "show", "--json", id_)
+    return ((rec.get("text") or rec["id"])[:80], rec) if isinstance(rec, dict) and rec.get("id") else None
+
+
+def video(id_: str):
+    rec = run_json("studio", "show", "--json", id_)
+    return ((rec.get("title") or rec["id"]), rec) if isinstance(rec, dict) and rec.get("id") else None
+
+
+def repo(id_: str):
+    rec = run_json("repos", "show", "--json", id_)
+    return ((rec.get("title") or rec["id"]), rec) if isinstance(rec, dict) and rec.get("id") else None
+
+
+def window(id_: str):
+    rows = run_json("ui-window", "list", "--json")
+    rec = next((w for w in rows or [] if isinstance(w, dict) and w.get("address") == id_), None)
+    return (f'{rec["app"]} — {rec["title"]}' if rec["title"] and rec["title"] != rec["app"] else rec["app"], rec) if rec else None
+
+
+def job(id_: str):
+    rec = run_json("jobsearch", "show", "--json", id_)
+    return (" — ".join(x for x in (rec.get("company"), rec.get("title")) if x) or rec["id"], rec) if isinstance(rec, dict) and rec.get("id") else None
+
+
+def stat(id_: str):
+    p = Path(id_)
+    if not p.is_absolute():
+        return None
+    try:
+        st = p.lstat()
+    except OSError:
+        return None
+    return p.name or id_, {"path": str(p), "folder": p.is_dir(), "size": None if p.is_dir() else st.st_size,
+                           "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(), "mime": mimetypes.guess_type(p.name)[0]}
+
+
+LOOKUP = {"task": task, "project": project, "event": event, "model": model, "build": build, "generation": generation,
+          "commit": commit, "service": service, "file": stat, "media": stat, "session": session, "message": message,
+          "video": video, "repo": repo, "window": window, "job": job}
+
+
+def parse(text: str) -> tuple[str, str]:
+    m = re.match(r"^([a-z][a-z0-9-]*):(.+)$", text.strip())
+    if not m:
+        sys.exit(f"ref: not a ref: {text!r} (kind:id, e.g. task:5b54b2db)")
+    return m.group(1), m.group(2)
+
+
+def cmd_show(a):
+    kind, id_ = parse(a.ref)
+    if kind not in LOOKUP:
+        sys.exit(f"ref: unknown kind {kind!r} (ref kinds)")
+    found = LOOKUP[kind](id_)
+    out = {"kind": kind, "id": id_, "title": found[0] if found else None, "record": found[1] if found else None}
+    print(json.dumps(out, indent=None if a.json else 1))
+    return 0 if found else 1
+
+
+def resume_argv(rec: dict) -> list[str] | None:
+    """A Claude desktop or CLI session in a new terminal tab, as a FORK (`--fork-session`: a new session that starts from its
+    history, so the original transcript never gets a line from us). Never while it is mid-turn: that would be a second
+    writer beside a live one."""
+    if rec.get("state") == "working":
+        sys.exit(f"ref: session:{rec['id'][:8]} is working right now; open it once its turn ends (it is {rec.get('surface')})")
+    path = Path(rec.get("transcript") or "")
+    if not path.is_file():
+        return None
+    cwd = None
+    with path.open(errors="replace") as f:
+        for _, line in zip(range(200), f):
+            try:
+                cwd = json.loads(line).get("cwd")
+            except ValueError:
+                continue
+            if cwd:
+                break
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    cfg = path.parents[2]  # <config dir>/projects/<project>/<id>.jsonl
+    login = {a.name: a.conf for a in acct.ACCOUNTS}.get(rec.get("account") or "")
+    if login and login != cfg:  # a desktop session of one login whose transcript sits in the other's folder
+        sys.exit(f"ref: session:{rec['id'][:8]} belongs to the {rec['account']} login but its transcript is in {cfg}; "
+                 "resuming it from a terminal would use the other account, so it isn't opened")
+    env = [] if cfg == HOME / ".claude" else [f"CLAUDE_CONFIG_DIR={cfg}"]
+    return ["kitty", "--directory", cwd, "env", *env, "claude", "--resume", rec["id"], "--fork-session"]
+
+
+def open_argv(kind: str, id_: str) -> list[str] | None:
+    ui = str(HOME / ".local/bin/ui-window")
+    if kind in ("task", "project"):
+        return [ui, "open", "planner", "--at", id_]  # the planner takes the first 8 characters too
+    if kind == "event":
+        return [ui, "open", "planner", "--at", "calendar"]
+    if kind == "model":
+        return [ui, "open", "settings", "usage"]
+    if kind in ("build", "generation", "commit"):
+        return [ui, "open", "settings", "system"]
+    if kind == "session":
+        rec = run_json("sessions", "show", "--json", id_)
+        if not isinstance(rec, dict):
+            return None
+        if rec.get("kind") == "agent":
+            return [ui, "open", "assistant", "--at", rec["id"]]
+        if rec.get("thread"):
+            return ["claude-session", "--account", rec["thread"].split(":")[1], "view"]
+        if rec.get("kind") == "claude":
+            return resume_argv(rec)
+        return None
+    if kind == "message":
+        return ["kitty", "--hold", "message", "show", id_]
+    if kind == "video":
+        rec = run_json("studio", "show", "--json", id_)
+        return [ui, "open", "studio", "--at", rec["id"]] if isinstance(rec, dict) and rec.get("id") else None
+    if kind == "repo":
+        rec = run_json("repos", "show", "--json", id_)
+        return [ui, "open", "files", "--at", rec["path"]] if isinstance(rec, dict) and rec.get("path") else None
+    if kind == "window":
+        return [ui, "focus", id_] if window(id_) else None
+    if kind == "job":
+        return [str(HOME / ".local/bin/jobsearch"), "open", id_]
+    if kind in ("file", "media"):
+        return [ui, "open", "files", "--at", id_ if Path(id_).is_dir() else str(Path(id_).parent)]
+    return None
+
+
+def cmd_open(a):
+    kind, id_ = parse(a.ref)
+    if kind not in LOOKUP:
+        sys.exit(f"ref: can't open a {kind!r} yet")
+    argv = open_argv(kind, id_)
+    if not argv:
+        hint = f" (in a terminal: claude --resume {id_})" if kind == "session" else ""
+        sys.exit(f"ref: {kind}:{id_} can't be brought up from outside{hint}")
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print(f"opened {kind}:{id_}")
+    return 0
+
+
+def cmd_kinds(a):
+    for k, v in KINDS.items():
+        print(f"{k:<11} {v}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ref", description="look up a ref (kind:id) and open it in its app")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("show", help="the thing's record")
+    s.add_argument("ref")
+    s.add_argument("--json", action="store_true", help="one line")
+    s.set_defaults(fn=cmd_show)
+    o = sub.add_parser("open", help="open it in its app")
+    o.add_argument("ref")
+    o.set_defaults(fn=cmd_open)
+    sub.add_parser("kinds", help="the kinds").set_defaults(fn=cmd_kinds)
+    a = p.parse_args()
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# ui-sidebar — a sidebar attached to the Claude terminal (kitty): things Claude shows open there,
+# as tabs. Hiding it gives the terminal its full width back; showing it brings the tabs back.
+#   ui-sidebar open <command…>   open a command's window in the sidebar (creates/reveals it)
+#   ui-sidebar expect            the next window that opens (within 30 s) goes to the sidebar
+#   ui-sidebar toggle|show|hide|fit   (fit: re-apply position/width)
+#   ui-sidebar status            prints: none | hidden | visible
+# Sidebar windows carry the Hyprland tag "sidebar". Width: token layout.sidebar_width (percent).
+# tier: show
+# tier read: status
+# see: docs/desktop.md → The Claude terminal's sidebar
+. "$HOME/.config/ui/build/tokens.sh"
+W=${UI_SIDEBAR_WIDTH:-38}
+HIDDEN="special:sidebar"
+STATE="${XDG_RUNTIME_DIR:-/tmp}/ui-sidebar"; mkdir -p "$STATE"
+
+clients()   { hyprctl clients -j; }
+sidebar()   { clients | jq -r '.[] | select(.tags | index("sidebar")) | .address'; }
+visible_sb(){ clients | jq -r '.[] | select((.tags | index("sidebar")) and (.workspace.name | startswith("special:") | not)) | .address' | head -1; }
+dispatch()  { hyprctl dispatch "$1" >/dev/null; }
+# launch through Hyprland so the app always gets the session's environment (display etc.)
+spawn()     { hyprctl dispatch "hl.dsp.exec_cmd([[$1]])" >/dev/null; }
+focus()     { dispatch "hl.dsp.focus({window=\"address:$1\"})"; }
+# focus only if that window is on the workspace being viewed (never pull the user elsewhere)
+here()      { [ "$(clients | jq -r --arg a "$1" '.[] | select(.address == $a) | .workspace.id')" = "$(hyprctl activeworkspace -j | jq '.id')" ]; }
+focus_here(){ here "$1" && focus "$1"; }
+tag()       { dispatch "hl.dsp.window.tag({tag=\"+sidebar\", window=\"address:$1\"})"; }
+
+# the terminal the sidebar belongs to: the one running Claude, else the focused kitty, else focused window
+anchor() {
+    local a=""
+    for pid in $(pgrep -f '/bin/claude( |$)'); do
+        p=$pid
+        while [ "${p:-1}" -gt 1 ]; do
+            a=$(clients | jq -r --argjson p "$p" '.[] | select(.pid == $p and (.workspace.name | startswith("special:") | not)) | .address' | head -1)
+            [ -n "$a" ] && { echo "$a"; return; }
+            p=$(ps -o ppid= -p "$p" | tr -d ' ')
+        done
+    done
+    a=$(clients | jq -r '.[] | select(.class == "claude-view") | .address' | head -1)
+    [ -n "$a" ] && { echo "$a"; return; }
+    # the terminal the sidebar was last attached to, if it's still open and on screen
+    if [ -f "$STATE/anchor" ]; then
+        a=$(clients | jq -r --arg a "$(cat "$STATE/anchor")" '.[] | select(.address == $a and (.workspace.name | startswith("special:") | not)) | .address')
+        [ -n "$a" ] && { echo "$a"; return; }
+    fi
+    a=$(hyprctl activewindow -j | jq -r 'select(.class == "kitty") | .address')
+    [ -n "$a" ] && { echo "$a"; return; }
+    ws=$(hyprctl activeworkspace -j | jq '.id')
+    a=$(clients | jq -r --argjson ws "$ws" '[.[] | select(.class == "kitty" and .workspace.id == $ws and .hidden == false)] | first | .address // empty')
+    [ -n "$a" ] && { echo "$a"; return; }
+    hyprctl activewindow -j | jq -r '.address // empty'
+}
+remember() { [ -n "$1" ] && echo "$1" > "$STATE/anchor"; }
+
+# put the sidebar to the RIGHT of the terminal and give it W percent.
+# (The tab plugin re-inserts new windows into the layout, which drops dwindle's "preselect",
+#  so the split may come out stacked or mirrored: fix it from the actual positions.)
+size() {
+    local a sb ax ay sx sy; a=$(anchor); sb=$(visible_sb); [ -z "$a" ] && return
+    # only when the terminal is on the workspace being viewed (never pull the user elsewhere);
+    # otherwise the next show/toggle fits it
+    local aws cws; aws=$(clients | jq -r --arg a "$a" '.[] | select(.address == $a) | .workspace.id')
+    cws=$(hyprctl activeworkspace -j | jq '.id'); [ "$aws" != "$cws" ] && return
+    focus "$a"
+    [ "$(hyprctl activewindow -j | jq -r .address)" = "$a" ] || return
+    if [ -n "$sb" ]; then
+        read -r ax ay < <(clients | jq -r --arg a "$a" '.[] | select(.address == $a) | "\(.at[0]) \(.at[1])"')
+        read -r sx sy < <(clients | jq -r --arg a "$sb" '.[] | select(.address == $a) | "\(.at[0]) \(.at[1])"')
+        if [ "$sx" = "$ax" ]; then dispatch 'hl.dsp.layout("togglesplit")'; sleep 0.1        # stacked → side by side
+            read -r sx sy < <(clients | jq -r --arg a "$sb" '.[] | select(.address == $a) | "\(.at[0]) \(.at[1])"'); fi
+        [ "${sx:-0}" -lt "${ax:-0}" ] && { dispatch 'hl.dsp.layout("swapsplit")'; sleep 0.1; } # sidebar on the left → swap
+    fi
+    dispatch "hl.dsp.layout(\"splitratio $(awk "BEGIN{print 2*(100-$W)/100}") exact\")"
+}
+
+# wait for a window that wasn't there before; print its address
+wait_new() {
+    local before="$1" secs="${2:-10}" i
+    for i in $(seq $((secs * 10))); do
+        n=$(clients | jq -r '.[].address' | grep -vxF -f <(printf '%s\n' "$before") | head -1)
+        [ -n "$n" ] && { echo "$n"; return 0; }
+        sleep 0.1
+    done
+    return 1
+}
+
+show() {
+    [ -n "$(visible_sb)" ] && return 0
+    local ids; ids=$(sidebar); [ -z "$ids" ] && return 1
+    local a; a=$(anchor); [ -z "$a" ] && return 1
+    remember "$a"
+    local ws; ws=$(clients | jq -r --arg a "$a" '.[] | select(.address == $a) | .workspace.id')
+    focus "$a"; dispatch 'hl.dsp.layout("preselect r")'
+    for id in $ids; do dispatch "hl.dsp.window.move({workspace=\"$ws\", follow=false, window=\"address:$id\"})"; done
+    sleep 0.5; size; focus_here "$a"
+}
+
+hide() {
+    local a; a=$(anchor)
+    for id in $(sidebar); do dispatch "hl.dsp.window.move({workspace=\"$HIDDEN\", follow=false, window=\"address:$id\"})"; done
+    [ -n "$a" ] && focus_here "$a"
+}
+
+# arrange for the next new window to land in the sidebar, then tag it
+prepare_and_catch() {   # $1 = command to run (optional), $2 = seconds to wait
+    local cmd="$1" secs="${2:-10}" before a sb
+    before=$(clients | jq -r '.[].address')
+    show
+    sb=$(visible_sb); a=$(anchor)
+    if [ -n "$sb" ]; then
+        # sidebar exists: the new window joins its tab group (hyprtabs open_in)
+        hyprctl eval "hl.plugin.hyprtabs.open_in('address:$sb', [[${cmd:-true}]])" >/dev/null
+    else
+        # no sidebar yet: the new window opens to the right of the terminal
+        [ -n "$a" ] && { focus_here "$a"; remember "$a"; }
+        dispatch 'hl.dsp.layout("preselect r")'
+        [ -n "$cmd" ] && spawn "$cmd"
+    fi
+    new=$(wait_new "$before" "$secs") || return 1
+    tag "$new"
+    # let the layout settle (the tab plugin re-inserts new windows) before sizing
+    if [ -z "$sb" ]; then sleep 0.6; size; fi
+    [ -n "$a" ] && focus_here "$a"     # keep typing in the terminal
+    echo "$new"
+}
+
+case "$1" in
+    open)   shift; [ -z "$*" ] && exit 1; prepare_and_catch "$*" 10 >/dev/null ;;
+    expect) ( prepare_and_catch "" 30 >/dev/null ) & disown ;;
+    show)   show ;;
+    fit)    size ;;
+    hide)   hide ;;
+    toggle) if [ -n "$(visible_sb)" ]; then hide; else show || echo "no sidebar yet" >&2; fi ;;
+    status) if [ -n "$(visible_sb)" ]; then echo visible; elif [ -n "$(sidebar)" ]; then echo hidden; else echo none; fi ;;
+    *) sed -n 2,9p "$0"; exit 1 ;;
+esac

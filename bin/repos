@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""repos — the git checkouts on this machine (~/system, ~/src, ~/GitHub), as refs.
+
+  repos ls [--json]           every checkout, latest commit first; a line is `repo:NAME "NAME"` (a ref, so a reply that
+                              quotes it shows chips) then its branch, uncommitted files, ahead/behind, last commit, size
+  repos show NAME [--json]    one checkout: the same, plus its last commits and the files changed but not committed
+  repos open NAME             open the checkout's folder in the file manager
+
+A repo's id is its folder name, the same name a `commit:NAME@SHA` ref uses (`system` is ~/system). Read only: nothing is
+fetched, so ahead/behind is against the upstream as of the last fetch or push.
+One shape (@chris/ui RepoData): id, title, path, place (system | src | GitHub), branch (null when detached), upstream,
+ahead, behind, changed (files changed or new, not committed), last ({sha, subject, date}), week (commits in the last
+7 days), remote (owner/name on GitHub, when it has one), size (bytes of git history, `git count-objects`).
+tier: read
+tier do: open
+card ls: repos
+run-by: ref (the repo kind), the local agent, Claude
+see: docs/storage.md → Where repos live
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+PLACES = (("src", HOME / "src"), ("GitHub", HOME / "GitHub"))
+REMOTE = re.compile(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+def checkouts() -> list[tuple[str, Path]]:
+    out = [("system", HOME / "system")] if (HOME / "system/.git").exists() else []
+    for place, base in PLACES:
+        if base.is_dir():
+            out += [(place, d) for d in sorted(base.iterdir()) if (d / ".git").exists()]
+    return out
+
+
+def git(d: Path, *args: str) -> str:
+    try:
+        r = subprocess.run(["git", "-C", str(d), *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def summary(place: str, d: Path) -> dict:
+    name = "system" if place == "system" else d.name
+    rec: dict = {"id": name, "title": name, "path": str(d), "place": place}
+    status = git(d, "status", "--porcelain=v1", "--branch", "--untracked-files=normal").splitlines()
+    head = status[0] if status and status[0].startswith("## ") else ""
+    m = re.match(r"^## (?:No commits yet on )?(\S+?)(?:\.\.\.(\S+))?(?: \[(.*)\])?$", head)
+    if m:
+        rec["branch"] = None if m.group(1) == "HEAD" else m.group(1)
+        rec["upstream"] = m.group(2)
+        for part in (m.group(3) or "").split(", "):
+            k, _, n = part.partition(" ")
+            if k in ("ahead", "behind") and n.isdigit():
+                rec[k] = int(n)
+    rec["changed"] = sum(1 for line in status[1:] if line.strip())
+    last = git(d, "log", "-1", "--format=%h%x1f%s%x1f%aI").rstrip("\n").split("\x1f")
+    if len(last) == 3:
+        rec["last"] = {"sha": last[0], "subject": last[1], "date": last[2]}
+    week = git(d, "rev-list", "--count", "--since=7.days", "HEAD").strip()
+    rec["week"] = int(week) if week.isdigit() else 0
+    if r := REMOTE.search(git(d, "remote", "get-url", "origin").strip()):
+        rec["remote"] = r.group(1)
+    objs = dict(line.split(": ", 1) for line in git(d, "count-objects", "-v").splitlines() if ": " in line)
+    kb = sum(int(objs.get(k, "0")) for k in ("size", "size-pack") if objs.get(k, "0").isdigit())
+    rec["size"] = kb * 1024
+    return {k: v for k, v in rec.items() if v is not None}
+
+
+def repos() -> list[dict]:
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda pd: summary(*pd), checkouts()))
+    return sorted(got, key=lambda r: (r.get("last") or {}).get("date") or "", reverse=True)
+
+
+def find(name: str) -> dict | None:
+    hits = [(p, d) for p, d in checkouts() if ("system" if p == "system" else d.name) == name]
+    if not hits:   # a prefix is enough when it names one checkout (case ignored)
+        hits = [(p, d) for p, d in checkouts() if ("system" if p == "system" else d.name).lower().startswith(name.lower())]
+    return summary(*hits[0]) if len(hits) == 1 else None
+
+
+def size_words(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}".replace(".0 ", " ")
+        n /= 1024
+    return ""
+
+
+def line(r: dict) -> str:
+    sync = [f"{r[k]} {k}" for k in ("ahead", "behind") if r.get(k)]
+    bits = [r.get("branch") or "detached", f"{r['changed']} uncommitted" if r.get("changed") else "clean", *sync,
+            (f"last commit {r['last']['date'][:10]}: {r['last']['subject'][:60]}" if r.get("last") else "no commits"),
+            f"{r['week']} commit" + ("s" if r["week"] > 1 else "") + " this week" if r.get("week") else None, size_words(r.get("size", 0))]
+    return f'repo:{r["id"]} {json.dumps(r["title"], ensure_ascii=False)}  ' + " · ".join(b for b in bits if b)
+
+
+def cmd_ls(a):
+    got = repos()
+    if a.json:
+        print(json.dumps(got, ensure_ascii=False))
+    elif not got:
+        print("no git checkouts in ~/system, ~/src or ~/GitHub")
+    else:
+        print("\n".join(line(r) for r in got))
+    return 0
+
+
+def cmd_show(a):
+    r = find(a.name)
+    if not r:
+        print(json.dumps(None) if a.json else f"repos: no checkout {a.name!r} (repos ls)", file=sys.stdout if a.json else sys.stderr)
+        return 1
+    d = Path(r["path"])
+    r["commits"] = [dict(zip(("sha", "subject", "date"), c.split("\x1f")))
+                    for c in git(d, "log", "-8", "--format=%h%x1f%s%x1f%aI").splitlines() if c.count("\x1f") == 2]
+    r["files"] = [s[3:] for s in git(d, "status", "--porcelain=v1", "--untracked-files=normal").splitlines()[:40] if s.strip()]
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False))
+        return 0
+    print(line(r))
+    print(f"  {r['path']}" + (f" · github.com/{r['remote']}" if r.get("remote") else "") + (f" · tracks {r['upstream']}" if r.get("upstream") else " · no upstream"))
+    for c in r["commits"]:
+        print(f"  commit:{r['id']}@{c['sha']}  {c['date'][:10]}  {c['subject'][:80]}")
+    for f in r["files"]:
+        print(f"  changed: {f}")
+    return 0
+
+
+def cmd_open(a):
+    r = find(a.name)
+    if not r:
+        sys.exit(f"repos: no checkout {a.name!r} (repos ls)")
+    return subprocess.run([str(HOME / ".local/bin/ui-window"), "open", "files", "--at", r["path"]]).returncode
+
+
+def main():
+    p = argparse.ArgumentParser(prog="repos", description="the git checkouts on this machine, as refs")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("ls", help="every checkout")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    s = sub.add_parser("show", help="one checkout")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("open", help="open a checkout's folder in the file manager")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_open)
+    a = p.parse_args()
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

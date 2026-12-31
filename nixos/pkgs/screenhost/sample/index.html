@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>screenhost sample</title>
+<style>
+  html,body{margin:0;height:100%;background:#0a0a0a;color:#e5e5e5;font:16px system-ui,sans-serif}
+  main{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}
+  button,input{font:inherit;padding:6px 12px;background:#1c1c1c;color:inherit;border:1px solid #333}
+  pre{margin:0;color:#999;min-height:1.4em}
+</style></head>
+<body><main>
+  <h1 style="font-weight:300;margin:0">screenhost sample bundle</h1>
+  <button id="ping">Ping the host</button><pre id="ping-out"></pre>
+  <form id="login" style="display:flex;gap:8px"><input id="field" placeholder="user, then password" autofocus><button>Send</button></form>
+  <pre id="login-out"></pre>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+$("ping").onclick = async () => { const r = await host.call("ping", { t: 1 }); $("ping-out").textContent = "pong " + JSON.stringify(r); };
+let phase = "user";
+$("login").onsubmit = async (e) => {
+  e.preventDefault(); const v = $("field").value; $("field").value = "";
+  const show = (r) => { if (!r.ok) { $("login-out").textContent = "error: " + r.error; return; }
+    const x = r.value; $("login-out").textContent = (x.messages || []).map(m => m.kind + ": " + m.text).join(" | ") + (x.accepted ? " ACCEPTED" : " " + (x.prompt ? x.prompt.kind + " " + x.prompt.text : "")); phase = x.accepted ? "done" : "answer"; };
+  if (phase === "user") show(await host.call("greetd.begin", { user: v }));
+  else if (phase === "answer") show(await host.call("greetd.respond", { answer: v }));
+};
+</script></body></html>

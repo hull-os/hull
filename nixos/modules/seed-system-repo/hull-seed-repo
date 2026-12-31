@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# hull-seed-repo SOURCE DEST [URL]
+# First boot of the release image: make the user's ~/system (DEST) a clone of the release repo shipped in the image
+# (SOURCE, a bare repo), so the home links, the build service and `sysbuild update` have a repo to work in. The remote is
+# called `upstream` (what `sysbuild update` fetches); with a URL it points there afterwards, else it keeps pointing at SOURCE.
+# Never touches a DEST that already is a repo, and never overwrites a folder that has something in it.
+set -euo pipefail
+
+source=${1:?usage: hull-seed-repo SOURCE DEST [URL]}
+dest=${2:?usage: hull-seed-repo SOURCE DEST [URL]}
+url=${3:-}
+
+if [ -d "$dest/.git" ]; then
+  echo "hull-seed-repo: $dest is already a repository; nothing to do"
+  exit 0
+fi
+if [ ! -e "$source" ]; then
+  echo "hull-seed-repo: no release repo at $source (the image builder puts it there)" >&2
+  exit 1
+fi
+if [ -e "$dest" ]; then
+  if [ -d "$dest" ] && [ -z "$(ls -A "$dest")" ]; then
+    rmdir "$dest"
+  else
+    echo "hull-seed-repo: $dest exists and isn't a repository; not touching it" >&2
+    exit 1
+  fi
+fi
+
+tmp="$dest.seeding"
+rm -rf "$tmp"
+# safe.directory: the source belongs to root (it lives in /etc), the clone runs as the user
+git -c "safe.directory=$source" clone --quiet --no-hardlinks --origin upstream --branch main "$source" "$tmp"
+[ -z "$url" ] || git -C "$tmp" remote set-url upstream "$url"
+# a commit identity for the merges `sysbuild update` makes and the agent's commits, unless the user has set their own
+if [ -z "$(git config --global user.email || true)" ]; then
+  git -C "$tmp" config user.name "${HULL_GIT_NAME:-Hull user}"
+  git -C "$tmp" config user.email "${HULL_GIT_EMAIL:-user@hull.invalid}"
+fi
+mv "$tmp" "$dest"
+echo "hull-seed-repo: $dest is now a clone of the release ($(git -C "$dest" describe --tags --always))"

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""sys-partition — erase a disk and give it a new partition table (sfdisk), after showing the exact plan.
+
+    sys-partition [--dry-run] DISK --table gpt|dos --part SIZE:TYPE[:NAME] [--part …]
+        SIZE: 10G, 500M, 1T or rest (the last one only)   TYPE: linux, efi, swap, data (Windows/any OS)
+        e.g. sys-partition /dev/sdb --table gpt --part rest:linux:backup
+    --dry-run prints the plan (the disk, what is on it now and is erased, the new layout, the exact sfdisk input)
+    and changes nothing. Refused: the disk the system runs from, a disk with anything mounted, a partition.
+    DISK may be a disk image file (no root needed). A real disk needs root: through agentd-root.
+
+tier: apply
+tier read: --dry-run
+dry-run: sys-partition --dry-run {args}
+undo: -
+see: docs/system-admin.md
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sysadmin as sa  # noqa: E402
+
+TYPES = {"gpt": {"linux": "L", "efi": "U", "swap": "S", "data": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"},
+         "dos": {"linux": "83", "efi": "ef", "swap": "82", "data": "7"}}
+UNITS = {"M": 2**20, "G": 2**30, "T": 2**40}
+
+
+def parse(args):
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    disk, table, parts, i = None, None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--table" and i + 1 < len(args):
+            table = args[i + 1]; i += 2
+        elif a == "--part" and i + 1 < len(args):
+            parts.append(args[i + 1]); i += 2
+        elif not a.startswith("-") and disk is None:
+            disk = a; i += 1
+        else:
+            raise sa.Refused(f"don't understand {a!r} (sys-partition --help)")
+    if not disk or table not in TYPES or not parts:
+        raise sa.Refused("usage: sys-partition [--dry-run] DISK --table gpt|dos --part SIZE:TYPE[:NAME] …")
+    layout = []
+    for n, spec in enumerate(parts):
+        bits = spec.split(":")
+        if len(bits) not in (2, 3):
+            raise sa.Refused(f"--part {spec!r}: SIZE:TYPE[:NAME]")
+        size, typ, name = bits[0], bits[1], (bits[2] if len(bits) == 3 else "")
+        if typ not in TYPES[table]:
+            raise sa.Refused(f"--part {spec!r}: type is one of {', '.join(TYPES[table])}")
+        if size == "rest":
+            if n != len(parts) - 1:
+                raise sa.Refused("only the last partition can be 'rest'")
+            nbytes = None
+        elif m := re.fullmatch(r"(\d+)([MGT])", size):
+            nbytes = int(m.group(1)) * UNITS[m.group(2)]
+        else:
+            raise sa.Refused(f"--part {spec!r}: size like 500M, 10G, 1T or rest")
+        if name and (table == "dos" or not re.fullmatch(r"[A-Za-z0-9 _.-]{1,36}", name)):
+            raise sa.Refused(f"--part {spec!r}: a name is for gpt, letters/digits/space/_.- up to 36")
+        layout.append({"size": nbytes, "type": typ, "name": name})
+    return dry, disk, table, layout
+
+
+def run(args):
+    if "--help" in args or "-h" in args:
+        print(__doc__.strip())
+        return 0
+    dry, target, table, layout = parse(args)
+    d = sa.check_disk(target)
+    fixed = sum(p["size"] for p in layout if p["size"])
+    if d.get("size") and fixed > d["size"] - 2 * 2**20:
+        raise sa.Refused(f"the partitions ({sa.human(fixed)}) don't fit on {target} ({sa.human(d['size'])})")
+    script = [f"label: {table}"]
+    for p in layout:
+        line = ([f"size={p['size'] // 2**20}MiB"] if p["size"] else []) + [f"type={TYPES[table][p['type']]}"]
+        if p["name"]:
+            line.append(f'name="{p["name"]}"')
+        script.append(", ".join(line))
+    script = "\n".join(script) + "\n"
+    print(f"sys-partition: plan for {'image file ' if d.get('image') else ''}{sa.describe(d) if not d.get('image') else target}")
+    if d.get("parts"):
+        print("  now: " + "; ".join(f"{p['name']} {sa.human(p['size'])} {p.get('fstype') or '-'}"
+                                    + (f' "{p["label"]}"' if p.get("label") else "") for p in d["parts"]))
+    print(f"  ERASES everything on {target}, then a new {table} table:")
+    rest = d.get("size", 0) - fixed
+    for n, p in enumerate(layout, 1):
+        size = sa.human(p["size"]) if p["size"] else f"rest (~{sa.human(rest)})"
+        print(f"    {n}  {size:<16} {p['type']}" + (f'  "{p["name"]}"' if p["name"] else ""))
+    print(f"  runs: sfdisk --wipe always --wipe-partitions always {target}, with:")
+    print("".join("    " + l + "\n" for l in script.splitlines()), end="")
+    if dry:
+        print("  (dry run: nothing changed)")
+        return 0
+    return sa.run_plan([(["sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions", "always", target], script)],
+                       root_needed=not d.get("image"))
+
+
+sa.main(run)

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# ui-show — open something for the user in the Claude terminal's sidebar (as a tab).
+#   ui-show https://…            web page (Chrome)
+#   ui-show path/file.ts[:LINE]  code/text in VS Code (at the line)
+#   ui-show image.png            image viewer (imv)
+#   ui-show video.mp4|audio.mp3  media player (mpv)
+#   ui-show file.pdf|page.html   Chrome
+#   ui-show directory            browse, at that folder
+#   ui-show browse [DIR]         our apps: browse (a new window at DIR, default ~), settings (at PAGE: bluetooth,
+#   ui-show settings [PAGE]      network, system…), the planner, job search. A single-window app that's already open
+#   ui-show planner | jobs       stays where it is (it just shows what was asked); otherwise it opens in the sidebar
+# tier: show
+# see: docs/desktop.md → The Claude terminal's sidebar
+t="$1"; [ -z "$t" ] && { sed -n 2,12p "$0"; exit 1; }
+# everything opens in the Claude terminal's sidebar (ui-sidebar); quoted for the shell
+run() { "$(dirname "$0")/ui-sidebar" open "$(printf '%q ' "$@")"; }
+# a single-window app: already open → it stays put and gets the request (its own single-instance hand-over);
+# not open → it opens in the sidebar.  $1 = its window class, the rest = the command
+app() {
+    local class="$1"; shift
+    if hyprctl clients -j | jq -e --arg c "$class" 'any(.[]; .class == $c)' >/dev/null; then
+        hyprctl dispatch "hl.dsp.exec_cmd([[$(printf '%q ' "$@")]])" >/dev/null
+    else
+        run "$@"
+    fi
+}
+case "$t" in
+    browse)   d="${2:-$HOME}"; [ -d "$d" ] || { echo "not a folder: $d" >&2; exit 1; }; run browse "$(realpath "$d")"; exit ;;
+    settings) if [ -n "$2" ]; then app settings settings --page "$2"; else app settings settings; fi; exit ;;
+    planner)  app personal-calendar personal-calendar; exit ;;
+    jobs|job-search) app application-harness application-harness; exit ;;
+esac
+case "$t" in
+    http://*|https://*) run google-chrome-stable --new-window "$t"; exit ;;
+esac
+f="${t%%:*}"; line="${t#*:}"; [ "$line" = "$t" ] && line=""
+[ -e "$f" ] || { echo "not found: $f" >&2; exit 1; }
+f=$(realpath "$f")
+case "${f,,}" in
+    *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp|*.svg) run imv "$f" ;;
+    *.mp4|*.mkv|*.webm|*.mov|*.mp3|*.wav|*.flac|*.ogg|*.m4a) run mpv --force-window=yes "$f" ;;
+    *.pdf|*.html|*.htm) run google-chrome-stable --new-window "file://$f" ;;
+    *) if [ -d "$f" ]; then run browse "$f"; else run code --reuse-window --goto "$f${line:+:$line}"; fi ;;
+esac

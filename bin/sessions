@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""sessions — one list of every agent conversation on this machine, in one shape (docs/orchestration.md → Sessions).
+
+  sessions ls [--recent] [--minutes N] [--all] [--kind KIND] [--json]
+                              the sessions running now (default; what the hooks record, fast), newest first;
+                              --recent: the last 60 minutes, ended ones too; --minutes N: the last N; --all: every one
+                              on disk (Claude transcripts of the last week, all agent conversations and coding jobs)
+                              a line starts `session:ID "Title"` and ends `task:ID`: refs, so a reply that quotes it shows chips
+  sessions registry [--json]  the live Claude sessions the hooks record ($XDG_RUNTIME_DIR/sessions/<id>.json, written by
+                              claude-state on every hook event; no transcript is read): id, state, lastAt, transcript, …;
+                              a record is stale when its lastAt is old (a working one older than 30 min is idle, any older
+                              than a day is dropped). `ls` moves over to it in a later stage (planner: Session registry)
+  sessions show ID [--json]   one conversation, with its latest steps: ID is its id (a Claude transcript's uuid, an
+                              agent conversation's or coding job's id, 8 characters are enough) or `thread:ACCOUNT`
+                              (a Claude account's persistent thread)
+
+Where they come from (all read only, each stays where its writer keeps it):
+  claude   Claude transcripts, each account's login folder (accounts.toml): Claude Code, the desktop apps and the
+           persistent tmux thread (`usage live` reads the ones on a planner task; the rest are read here)
+  agent    the local agent's conversations, ~/.local/state/agent/conversations (the Assistant window, `agent ask`)
+  job      the agent's coding jobs, ~/.local/state/agent/code/jobs (OpenCode on a branch)
+
+One shape (@chris/ui SessionData): id, kind (claude | agent | job), surface (thread, cli, app, assistant, job), title,
+task (planner id, 8 characters), account, model, state (working: mid-turn / waiting: its turn ended / idle),
+waiting (messages not delivered yet for it, its thread or its task: bin/message's inbox; absent when none) and
+messageIds (which ones),
+since, lastAt, activity (latest steps), transcript (a file), tokens (in + out from the spend ledger, ~/.local/state/usage/spend.jsonl).
+tier: read
+see: docs/orchestration.md → Sessions
+card ls: sessions
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hull_accounts as acct   # the accounts: ~/.config/hull/accounts.toml
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state")
+AGENT = STATE / "agent"
+WEEK_MIN = 7 * 24 * 60
+ASSISTANT_LIVE_S = 120   # a conversation answered in the last two minutes is working
+
+
+def load_usage():
+    """`usage` is a script, not a module: its readers (live transcripts, accounts, the ledger) are used as they are."""
+    path = str(Path(__file__).resolve().with_name("usage"))
+    loader = importlib.machinery.SourceFileLoader("usage_cmd", path)
+    spec = importlib.util.spec_from_loader("usage_cmd", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+U = load_usage()
+
+
+def iso(ts: float | None) -> str | None:
+    return dt.datetime.fromtimestamp(float(ts), dt.timezone.utc).isoformat().replace("+00:00", "Z") if ts else None
+
+
+def tokens_by_ref() -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for r in U.records():
+        if r.get("ref"):
+            out[str(r["ref"])] += int(r.get("in") or 0) + int(r.get("out") or 0)
+    return out
+
+
+# ---- Claude transcripts ----
+
+def first_user_text(f: Path) -> str | None:
+    """What the conversation began with (a transcript's first user line), as a title."""
+    try:
+        with open(f, "rb") as fh:
+            for _ in range(60):
+                raw = fh.readline()
+                if not raw:
+                    break
+                if b'"user"' not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                m = d.get("message")
+                if d.get("type") != "user" or not isinstance(m, dict) or d.get("isSidechain"):
+                    continue
+                c = m.get("content")
+                texts = [c] if isinstance(c, str) else [x.get("text", "") for x in c or [] if isinstance(x, dict) and x.get("type") == "text"]
+                for t in texts:
+                    t = re.sub(r"<[^>]+>.*?</[^>]+>", "", t or "", flags=re.S).strip()
+                    if t:
+                        return U.one_line(t, 90)
+    except OSError:
+        pass
+    return None
+
+
+def light_session(f: Path, acc: str, now: dt.datetime, threads: dict, orgs: dict, names: dict):
+    """A transcript that isn't on a planner task: who, where, state and latest steps from its tail."""
+    try:
+        size = f.stat().st_size
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - U.LIVE_TAIL))
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    if size > U.LIVE_TAIL:
+        lines = lines[1:]
+    model, entry, since, last_at, last, steps = None, None, None, None, None, []
+    for raw in lines:
+        if b'"assistant"' not in raw and b'"user"' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        m = d.get("message")
+        if d.get("type") not in ("assistant", "user") or not isinstance(m, dict) or d.get("isSidechain"):
+            continue
+        entry = entry or d.get("entrypoint")
+        ts = d.get("timestamp")
+        since, last_at = since or ts, ts or last_at
+        content = m.get("content")
+        if d["type"] == "user":
+            last = "user"
+            continue
+        if m.get("model") and m["model"] != "<synthetic>":
+            model = m["model"]
+        for c in content or []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "text" and c.get("text", "").strip():
+                steps.append({"at": ts, "kind": "say", "text": U.one_line(c["text"])})
+            elif c.get("type") == "tool_use":
+                st = U.tool_step(str(c.get("name") or ""), c.get("input") or {})
+                if st and st[1]:
+                    steps.append({"at": ts, "kind": st[0], "text": st[1]})
+        stop = m.get("stop_reason")
+        last = "tool" if stop == "tool_use" or any(isinstance(c, dict) and c.get("type") == "tool_use" for c in content or []) \
+            else "end" if stop in ("end_turn", "stop_sequence", "max_tokens") else last
+    seen = U.at(last_at)
+    age = (now - seen).total_seconds() / 60 if seen else 1e9
+    state = "waiting" if last == "end" else "working" if age < 5 or (last == "tool" and age < 30) else "idle"
+    if entry == "claude-desktop":
+        surface, account = "app", names.get(orgs.get(f.stem)) or U.ACCOUNT_NAMES.get(acc, acc)
+    else:
+        surface, account = ("thread" if threads.get(acc) == f.stem else "cli"), U.ACCOUNT_NAMES.get(acc, acc)
+    out: list = []
+    for s in steps:
+        if not out or out[-1]["text"] != s["text"]:
+            out.append(s)
+    return {"session": f.stem, "task": None, "account": account, "surface": surface, "model": model, "state": state,
+            "since": since, "lastAt": last_at, "activity": out[-6:], "transcript": str(f)}
+
+
+class LazyOrgs(dict):
+    """usage's session→org map, read on first use (0.17 s: it opens every desktop session record)."""
+
+    def get(self, key, default=None):
+        if not self:
+            self.update(U.session_orgs())
+            self.setdefault("\0loaded", None)
+        return super().get(key, default)
+
+
+def claude_sessions(minutes: float, now: dt.datetime, only: str | None = None, live: bool = False) -> list[dict]:
+    """`only`: just the transcript with this id (a prefix), however old."""
+    cut = now.timestamp() - minutes * 60
+    threads = {a: (U.THREAD_IDS / f"{a}.id").read_text().strip() for a in U.CLI_CONFS if (U.THREAD_IDS / f"{a}.id").exists()}
+    recent = []
+    for acc, conf in U.CLI_CONFS.items():
+        for f in (conf / "projects").glob(f"*/{only or ''}*.jsonl"):
+            try:
+                if only or f.stat().st_mtime >= cut:
+                    recent.append((acc, f))
+            except OSError:
+                pass
+    if not recent:
+        return []
+    # the registry (what the hooks recorded, docs/orchestration.md → Session registry) answers state, task and account for
+    # the live sessions; only the others (ended ones, sessions without the hooks) are worked out from their transcripts
+    reg = {r["id"]: r for r in registry(now)}
+    rest = [(acc, f) for acc, f in recent if f.stem not in reg]
+    names = dict(U.desktop_orgs())
+    orgs = LazyOrgs()   # which desktop account a session ran as: read only when a session that left no record is a desktop one
+    out = []
+    for acc, f in recent:
+        r = reg.get(f.stem)
+        if live and not r:
+            continue
+        if r:
+            s = light_session(f, acc, now, threads, {f.stem: r.get("org")}, names)
+            if s:
+                s["state"] = r["state"]
+                if r.get("task"):
+                    s["task"] = r["task"][:8]
+        else:  # ended, or running without the hooks: its transcript's tail, and the task the usage hook last noted for it
+            s = light_session(f, acc, now, threads, orgs, names)
+            if s and (t := (U.read_json(U.SESSIONS / f"{f.stem}.json") or {}).get("task")) and t != U.LEAD:
+                s["task"] = t[:8]
+        if s:
+            out.append(shape_claude(s, f, acc, threads))
+    return out
+
+
+def shape_claude(s: dict, f: Path, acc: str, threads: dict) -> dict:
+    title = None
+    if s.get("task"):
+        title = task_title(s["task"])
+    return {
+        "id": s["session"], "kind": "claude", "surface": s.get("surface"), "title": title or first_user_text(f),
+        "task": s.get("task"), "account": s.get("account"), "model": s.get("model"), "state": s.get("state"),
+        "since": s.get("since"), "lastAt": s.get("lastAt"), "activity": s.get("activity") or [], "transcript": s.get("transcript"),
+        "thread": f"thread:{acc}" if threads.get(acc) == f.stem else None,
+    }
+
+
+_TITLES: dict[str, str | None] | None = None
+PLANNER_API = os.environ.get("PLANNER_URL", "http://127.0.0.1:8770")
+
+
+def task_title(ref: str) -> str | None:
+    """A planner task's title by id or 8-character prefix: every task in one request to the planner's server (a
+    `planner show` process per task cost 0.14 s each, 1.3 s of a 1.6 s listing). None when the server doesn't answer."""
+    global _TITLES
+    if _TITLES is None:
+        import urllib.request
+        today = dt.date.today().isoformat()
+        try:
+            with urllib.request.urlopen(f"{PLANNER_API}/api/personal/events?from={today}&to={today}", timeout=5) as r:
+                _TITLES = {x["id"]: x.get("title") for x in json.load(r).get("series", []) if x.get("isTask")}
+        except (OSError, ValueError, KeyError):
+            _TITLES = {}
+    if ref in _TITLES:
+        return _TITLES[ref]
+    return next((t for i, t in _TITLES.items() if i.startswith(ref)), None) if len(ref) >= 4 else None
+
+
+# ---- the local agent: conversations and coding jobs ----
+
+def agent_sessions(minutes: float, now: dt.datetime) -> list[dict]:
+    cut = now.timestamp() - minutes * 60
+    out = []
+    for f in (AGENT / "conversations").glob("*.json"):
+        d = U.read_json(f)
+        if not isinstance(d, dict):
+            continue
+        upd = d.get("updated") or f.stat().st_mtime
+        if upd < cut:
+            continue
+        out.append({
+            "id": d.get("id") or f.stem, "kind": "agent", "surface": "assistant", "title": d.get("title"), "task": (str(d.get("task") or "")[:8] or None), "account": None,
+            "model": d.get("model"), "state": "working" if now.timestamp() - upd < ASSISTANT_LIVE_S else "idle",
+            "since": iso(d.get("created")), "lastAt": iso(upd), "activity": [], "transcript": str(f), "thread": None,
+        })
+    return out
+
+
+def job_sessions(minutes: float, now: dt.datetime) -> list[dict]:
+    cut = now.timestamp() - minutes * 60
+    out = []
+    for f in (AGENT / "code" / "jobs").glob("*.json"):
+        d = U.read_json(f)
+        if not isinstance(d, dict):
+            continue
+        started = float(d.get("started") or 0)
+        upd = max(started, f.stat().st_mtime)
+        running = str(d.get("state", "")).lower() in ("running", "starting", "working")
+        if upd < cut and not running:
+            continue
+        out.append({
+            "id": d.get("id") or f.stem, "kind": "job", "surface": "job", "title": U.one_line(str(d.get("task") or ""), 90) or None,
+            "task": (d.get("planner") or "")[:8] or None, "account": None, "model": d.get("model"),
+            "state": "working" if running else "idle", "since": iso(started), "lastAt": iso(upd),
+            "activity": [{"kind": "say", "text": U.one_line(d["summary"])}] if d.get("summary") else [], "transcript": str(f), "thread": None,
+            "detail": d.get("state"),
+        })
+    return out
+
+
+# ---- everything ----
+
+MESSAGES = Path(os.environ.get("MESSAGE_DIR") or STATE / "messages")   # bin/message's inbox, one JSON file a message
+
+
+def waiting_messages() -> list[dict]:
+    """Messages not delivered yet (queued: its thread is mid-turn; held: no way in yet), read straight from the files."""
+    out = []
+    for f in MESSAGES.glob("*.json"):
+        try:
+            m = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict) and m.get("state") in ("held", "queued"):
+            out.append(m)
+    return out
+
+
+def count_waiting(rows: list[dict]) -> None:
+    """Each row's `waiting`: how many messages wait for it (sent to it, its thread, or the task it is on)."""
+    msgs = waiting_messages()
+    if not msgs:
+        return
+    for r in rows:
+        ids = []
+        for m in msgs:
+            kind, _, ident = m["to"].partition(":")
+            if (kind == "session" and r["id"].startswith(ident)) or (kind == "thread" and r.get("thread") == m["to"]) \
+                    or (kind == "task" and (r.get("task") or "-").startswith(ident[:8])):
+                ids.append(m["id"])
+        if ids:
+            r["waiting"], r["messageIds"] = len(ids), ids
+
+
+def everything(minutes: float, now: dt.datetime, only: str | None = None, tokens: bool = True, live: bool = False) -> list[dict]:
+    rows = [*claude_sessions(minutes, now, only, live), *agent_sessions(minutes, now), *job_sessions(minutes, now)]
+    if only:
+        rows = [r for r in rows if r["id"].startswith(only)]
+    if tokens:   # a sum over the whole spend ledger (0.08 s): `show` has it, a listing leaves it out
+        spent = tokens_by_ref()
+        for r in rows:
+            r["tokens"] = spent.get(r["id"]) or None
+    count_waiting(rows)
+    return sorted(rows, key=lambda r: r.get("lastAt") or "", reverse=True)
+
+
+def find(key: str, rows: list[dict]) -> dict | None:
+    if key.startswith("thread:"):
+        return next((r for r in rows if r.get("thread") == key), None)
+    hits = [r for r in rows if r["id"] == key] or [r for r in rows if r["id"].startswith(key)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def when(iso_text: str | None) -> str:
+    t = U.at(iso_text) if iso_text else None
+    if not t:
+        return "-"
+    s = (dt.datetime.now(dt.timezone.utc) - t).total_seconds()
+    return f"{int(s)}s" if s < 90 else f"{int(s // 60)}m" if s < 5400 else f"{s / 3600:.0f}h" if s < 172800 else f"{s / 86400:.0f}d"
+
+
+REGISTRY = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "sessions"
+STALE_WORKING_MIN = 30   # a session "working" this long without a hook event died mid-turn (or waits on something unseen)
+DROP_MIN = 24 * 60       # a record this old is a session that never sent SessionEnd
+
+
+def registry(now: dt.datetime, directory: Path | None = None) -> list[dict]:
+    """The live Claude sessions the hooks record, newest first, expiry applied (a record file is a few hundred bytes)."""
+    out = []
+    for f in (directory or REGISTRY).glob("*.json"):
+        try:
+            r = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue  # being replaced, or garbled: the next event rewrites it
+        seen = U.at(r.get("lastAt"))
+        if not isinstance(r, dict) or not r.get("id") or not seen:
+            continue
+        age = (now - seen).total_seconds() / 60
+        if age > DROP_MIN:
+            continue
+        if r.get("state") == "working" and age > STALE_WORKING_MIN:
+            r = {**r, "state": "idle", "stale": True}
+        out.append(r)
+    return sorted(out, key=lambda r: r["lastAt"], reverse=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="sessions", description="one list of every agent conversation")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ls = sub.add_parser("ls")
+    ls.add_argument("--minutes", type=float, default=None, help="history: everything alive in the last N minutes, ended ones too")
+    ls.add_argument("--recent", action="store_true", help="history: the last 60 minutes, ended sessions too")
+    ls.add_argument("--all", action="store_true")
+    ls.add_argument("--live", action="store_true", help="the default: only the Claude sessions the hooks say are running (no transcript of an ended one is read)")
+    ls.add_argument("--kind", choices=["claude", "agent", "job"])
+    ls.add_argument("--json", action="store_true")
+    rg = sub.add_parser("registry")
+    rg.add_argument("--json", action="store_true")
+    sh = sub.add_parser("show")
+    sh.add_argument("id")
+    sh.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    now = dt.datetime.now(dt.timezone.utc)
+
+    if a.cmd == "registry":
+        rows = registry(now)
+        if a.json:
+            print(json.dumps({"at": now.isoformat(), "sessions": rows}, indent=1))
+            return 0
+        for r in rows:
+            print(f"{r['id'][:8]}  {r['state']:<8} {when(r['lastAt']):>4}  {r.get('entrypoint') or '':<15} "
+                  f"{('task:' + r['task'][:8]) if r.get('task') else '':<14} {r.get('cwd') or ''}")
+        return 0
+
+    if a.cmd == "ls":
+        history = a.all or a.recent or a.minutes is not None
+        if not history:
+            a.live = True   # the default: what is running now; history is asked for
+        if a.minutes is None:
+            a.minutes = 60
+        rows = everything(WEEK_MIN * 100 if a.all else a.minutes, now, tokens=False, live=a.live and not history)
+        if a.all:  # Claude transcripts of the last week only; the agent's own are small
+            rows = [r for r in rows if r["kind"] != "claude" or (U.at(r.get("lastAt")) and (now - U.at(r["lastAt"])).days < 7)]
+        if not a.all:  # a transcript's file can be touched later than its last message
+            rows = [r for r in rows if not (U.at(r.get("lastAt")) and (now - U.at(r["lastAt"])).total_seconds() > a.minutes * 60)]
+        if a.kind:
+            rows = [r for r in rows if r["kind"] == a.kind]
+        if a.json:
+            print(json.dumps({"at": now.isoformat(), "sessions": rows}, indent=1))
+            return 0
+        for r in rows:  # `session:ID "Title"` and `task:ID`: the ref form, so a reply that quotes a line shows chips
+            title = (r.get("title") or "").replace('"', "'")
+            ref = f"session:{r['id'][:8]}" + (f' "{title}"' if title else "")
+            task = f"task:{r['task']}" if r.get("task") else ""
+            print(f"{ref}  {r['kind']} {r.get('surface') or ''} {r.get('state') or ''} {when(r.get('lastAt'))}"
+                  f"{'  ' + r['model'] if r.get('model') else ''}{'  ' + r['account'] if r.get('account') else ''}{'  ' + task if task else ''}"
+                  f"{'  ' + str(r['waiting']) + ' message(s) waiting' if r.get('waiting') else ''}")
+        return 0
+
+    key = a.id
+    if key.startswith("thread:"):  # a thread is the Claude session its account's persistent tmux thread is in
+        tid = U.THREAD_IDS / f"{key.split(':', 1)[1]}.id"
+        key = tid.read_text().strip() if tid.exists() else key
+    rows = everything(WEEK_MIN * 100, now, None if key.startswith("thread:") else key)
+    row = find(a.id if a.id.startswith("thread:") else key, rows)
+    if not row:
+        print(f"sessions: no session {a.id!r} (or {a.id!r} matches several; `sessions ls --all`)", file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(row, indent=1))
+        return 0
+    for k in ("id", "kind", "surface", "title", "task", "account", "model", "state", "since", "lastAt", "tokens", "transcript"):
+        if row.get(k) is not None:
+            print(f"{k:<10} {row[k]}")
+    for s in row.get("activity", []):
+        print(f"  {s.get('kind', ''):<7} {s['text']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

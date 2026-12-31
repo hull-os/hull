@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ui-say — speak text aloud (offline, Kokoro voice from ~/.local/share/ui-voice).
+#   ui-say [--voice af_heart] [--speed 1.0] [--stop] "text"      (or text on stdin)
+# A new ui-say interrupts one that's still talking. --stop just stops.
+# tier: show
+# see: docs/ui-library.md → Components
+V="$HOME/.local/share/ui-voice"; voice=af_heart; speed=1.0; text=""
+while [ $# -gt 0 ]; do case "$1" in
+    --voice) voice="$2"; shift 2 ;; --speed) speed="$2"; shift 2 ;;
+    --stop) [ -f "$V/say.pid" ] && kill "$(cat "$V/say.pid")" 2>/dev/null; exit 0 ;;
+    *) text="$text $1"; shift ;; esac; done
+[ -z "${text// }" ] && text=$(cat)
+[ -z "${text// }" ] && exit 1
+[ -f "$V/say.pid" ] && kill "$(cat "$V/say.pid")" 2>/dev/null
+out="$V/say.wav"
+UI_TEXT="$text" "$V/venv/bin/python3" - "$V/models" "$voice" "$speed" "$out" <<'PY' || exit 1
+import os, sys, soundfile as sf
+from kokoro_onnx import Kokoro
+m, voice, speed, out = sys.argv[1:5]
+k = Kokoro(f"{m}/kokoro-v1.0.onnx", f"{m}/voices-v1.0.bin")
+s, r = k.create(os.environ["UI_TEXT"].strip(), voice=voice, speed=float(speed), lang="en-us")
+sf.write(out, s, r)
+PY
+pw-play "$out" & echo $! > "$V/say.pid"; wait $!; rm -f "$V/say.pid"

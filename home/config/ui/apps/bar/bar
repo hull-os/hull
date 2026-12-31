@@ -1,0 +1,471 @@
+#!/usr/bin/env ui-gtk-python
+"""bar — the top bar: our own animated icons (design-system/icons/bar) in a GTK 4 layer-shell window per monitor,
+drawn by a WebKit web view (page.html + bar.js, look from build/bar.css). This process collects the state
+(Hyprland events, wpctl, bluetoothctl, nmcli, voice / sidebar / Claude / OBS recording status) and pushes it to the page;
+clicks come back as messages and run the same commands waybar did. See docs/desktop.md → Top bar.
+
+tier: show
+run-by: login (hyprland.lua autostart)
+see: docs/desktop.md → Top bar
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+import traceback
+import warnings
+
+import gi
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, WebKit  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+UI = f"{HOME}/.config/ui"
+ICONS = os.environ.get("BAR_ICONS", f"{HOME}/src/design-system/icons/bar")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+ENV = dict(os.environ, PATH=f"{os.environ.get('PATH', '')}:{HOME}/.local/bin:/run/current-system/sw/bin")
+
+
+def sh(*cmd, timeout=3):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=ENV).stdout
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def spawn(cmd):
+    subprocess.Popen(["sh", "-c", cmd], env=ENV, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def tokens():
+    v = {}
+    for line in open(f"{UI}/build/tokens.sh"):
+        m = re.match(r"(\w+)=(.*)", line.strip())
+        if m:
+            v[m[1]] = m[2]
+    return v
+
+
+# ---------------------------------------------------------------- page
+
+def build_page():
+    page = open(f"{HERE}/page.html").read()
+    page = page.replace("/*ICONS_CSS*/", open(f"{ICONS}/icons.css").read())
+    page = page.replace("/*BAR_CSS*/", open(f"{UI}/build/bar.css").read())
+    page = page.replace("/*BAR_JS*/", open(f"{HERE}/bar.js").read())
+    for name in ("start", "record", "pause", "claude", "mic", "terminal", "sidebar", "volume", "bluetooth", "wifi", "wired", "power"):
+        svg = open(f"{ICONS}/{name}.svg").read()
+        svg = re.sub(r"<!--.*?-->", "", svg, flags=re.S)
+        page = page.replace(f"/*ICON:{name}*/", svg)
+    return page
+
+
+# ---------------------------------------------------------------- state
+
+def workspaces():
+    try:
+        ws = json.loads(sh("hyprctl", "workspaces", "-j") or "[]")
+        mons = json.loads(sh("hyprctl", "monitors", "-j") or "[]")
+    except json.JSONDecodeError:
+        return None
+    active = {m.get("activeWorkspace", {}).get("id") for m in mons if m.get("focused")}
+    # only normal workspaces: special ones (special:obs) are listed without an "id" in Hyprland 0.57
+    ws = [w for w in ws if isinstance(w.get("id"), int) and w["id"] > 0]
+    return [{"id": w["id"], "active": w["id"] in active, "windows": w.get("windows", 0)}
+            for w in sorted(ws, key=lambda w: w["id"])]
+
+
+def volume():
+    out = sh("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")  # "Volume: 0.67" or "Volume: 0.67 [MUTED]"
+    m = re.search(r"([\d.]+)", out)
+    if not m:
+        return None
+    pct = round(float(m[1]) * 100)
+    state = "muted" if "MUTED" in out or pct == 0 else "max" if pct >= 100 else "on"
+    return {"state": state, "percent": pct, "playing": playing()}
+
+
+def playing():
+    # an audio stream is running (PipeWire node state "running" for an output stream)
+    try:
+        nodes = json.loads(sh("pw-dump", timeout=2) or "[]")
+    except json.JSONDecodeError:
+        return False
+    for n in nodes:
+        info = n.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("media.class") == "Stream/Output/Audio" and info.get("state") == "running":
+            return True
+    return False
+
+
+def mic():
+    v = f"{HOME}/.local/share/ui-voice"
+    try:
+        pid = int(open(f"{v}/listen.pid").read().strip())
+        os.kill(pid, 0)
+        return "recording"
+    except (OSError, ValueError):
+        pass
+    return "transcribing" if os.path.exists(f"{v}/transcribing") else "idle"
+
+
+def recording():
+    """OBS recording state for the record button (obs-ctl, docs/obs.md). Only asks OBS when it is running."""
+    starting = os.path.exists(f"{RUNTIME}/obs-ctl.starting")
+    if not starting and not any(sh("pgrep", "-x", n).strip() for n in (".obs-wrapped", "obs")):
+        return {"state": "idle", "ms": 0}
+    try:
+        d = json.loads(sh("obs-ctl", "state", timeout=4) or "{}")
+    except json.JSONDecodeError:
+        d = {}
+    return {"state": d.get("record", "idle"), "ms": d.get("ms", 0)}
+
+
+def sidebar():
+    s = sh(f"{UI}/components/ui-sidebar", "status").strip()
+    return {"visible": "open", "hidden": "hidden"}.get(s, "none")
+
+
+def claude():
+    """Aggregate of the Claude sessions' states (written by the claude-state hook): waiting > thinking > idle."""
+    d = f"{RUNTIME}/claude-state"
+    states = []
+    try:
+        for f in os.listdir(d):
+            p = f"{d}/{f}"
+            if time.time() - os.path.getmtime(p) > 3600:  # a session that vanished without its end hook
+                continue
+            states.append(open(p).read().strip())
+    except OSError:
+        pass
+    return "waiting" if "waiting" in states else "thinking" if "thinking" in states else "idle"
+
+
+# sysbuild (docs/system-service.md → Visible: the bar item): read its status file, turn it into what the item shows
+SYSBUILD_STATUS = "/run/sysbuild/status.json"
+SYSBUILD_SEEN = f"{RUNTIME}/sysbuild-seen"  # the failed job the owner already clicked
+# overall progress: each step owns a slice of the bar; building fills its slice from Nix's own counts
+STEP_SLICE = {"checking": (0.0, 0.08), "building": (0.08, 0.72), "fixing hashes": (0.08, 0.72), "switching": (0.72, 0.82),
+              "restarting": (0.82, 0.88), "verifying": (0.88, 1.0), "rolling back": (0.88, 1.0)}
+
+
+def sysbuild_label(job):
+    step, detail = job.get("step") or "queued", job.get("detail") or ""
+    if step == "building":
+        m = re.match(r"(\d+/\d+) built", detail)
+        return f"Building {m.group(1)}" if m else ("Evaluating" if detail == "evaluating" else "Building")
+    if step == "fixing hashes":
+        return f"Fixing {detail} hash" if detail else "Fixing a hash"
+    return {"checking": "Checking", "switching": "Switching", "restarting": "Restarting", "verifying": "Checking again",
+            "rolling back": "Rolling back", "queued": "Waiting"}.get(step, step.capitalize())
+
+
+def sysbuild():
+    try:
+        with open(SYSBUILD_STATUS) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return {"mode": "none"}
+    queued = len(st.get("queued") or [])
+    run = st.get("running")
+    if run:
+        step = run.get("step") or "checking"
+        lo, hi = STEP_SLICE.get(step, (0.0, 0.08))
+        frac = run.get("progress") if step == "building" else None
+        progress = round(lo + (hi - lo) * frac, 3) if isinstance(frac, (int, float)) else lo
+        why = "; ".join(r.get("why", "") for r in run.get("requests", []) if r.get("why"))
+        return {"mode": "running", "text": sysbuild_label(run), "progress": progress,
+                "moving": step == "building" and frac is None, "queued": queued, "job": run.get("id"),
+                "title": f"{'Upgrading' if run.get('kind') == 'upgrade' else 'Updating'} the system: {why or run.get('kind')}"
+                         " (click: follow it in a terminal)"}
+    pend = st.get("pending") or {}
+    apps, needs = pend.get("apps") or [], pend.get("needs")
+    if apps or needs:
+        what = [f"restart {', '.join(a['name'] for a in apps)}"] if apps else []
+        if needs:
+            what.append(f"{needs} to finish")
+        return {"mode": "done", "text": "System upgraded" if pend.get("kind") == "upgrade" else "System updated",
+                "apps": len(apps), "needs": needs, "title": "Click to " + " and ".join(what)}
+    last = st.get("last") or {}
+    try:
+        seen = open(SYSBUILD_SEEN).read().strip()
+    except OSError:
+        seen = ""
+    if last.get("state") == "failed" and last.get("id") != seen:
+        result = " ".join((last.get("result") or "").split())
+        short = result.split(": ", 1)[1] if last.get("rolled_back") and ": " in result else ""
+        text = f"Rolled back: {short[:40]}" if last.get("rolled_back") else "Build failed"
+        return {"mode": "failed", "text": text, "job": last.get("id"), "title": result[:400] + " (click: the full report)"}
+    if last.get("state") == "done" and time.time() - (last.get("finished") or 0) < 8:
+        switched = (last.get("result") or "").startswith("switched")
+        return {"mode": "done", "text": "System updated" if switched else "Up to date", "apps": 0, "needs": None,
+                "fleeting": True, "title": last.get("result", "")[:400]}
+    rel = (st.get("watch") or {}).get("release") or {}   # the release image: a newer Hull release on the channel
+    if (rel.get("detail") or "").startswith("update available"):
+        return {"mode": "available", "text": "Update available",
+                "title": rel["detail"][:200] + " (click: what is in it)"}
+    return {"mode": "none"}
+
+
+def bluetooth():
+    show = sh("bluetoothctl", "show")
+    if "Powered: yes" not in show:
+        return {"state": "off"}
+    if "Discovering: yes" in show:
+        return {"state": "scanning"}
+    connected = sh("bluetoothctl", "devices", "Connected").strip()
+    return {"state": "connected" if connected else "on"}
+
+
+def network():
+    devs = [l.split(":") for l in sh("nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev").splitlines()]
+    wired = next((d for d in devs if d[0] == "ethernet" and d[1] == "connected"), None)
+    wifi = next((d for d in devs if d[0] == "wifi"), None)
+    if wifi and wifi[1] == "connected":
+        sig = 0
+        for l in sh("nmcli", "-t", "-f", "IN-USE,SIGNAL,SSID", "dev", "wifi", "list", "--rescan", "no").splitlines():
+            if l.startswith("*"):
+                sig = int(l.split(":")[1] or 0)
+                break
+        level = 4 if sig >= 80 else 3 if sig >= 60 else 2 if sig >= 40 else 1 if sig >= 20 else 0
+        return {"kind": "wifi", "state": f"s{level}", "label": wifi[2]}
+    if wifi and wifi[1].startswith("connecting"):
+        return {"kind": "wifi", "state": "connecting", "label": ""}
+    if wired:
+        return {"kind": "wired", "state": "up", "label": ""}
+    return {"kind": "wifi", "state": "offline", "label": ""}
+
+
+# ---------------------------------------------------------------- app
+
+class Bar:
+    def __init__(self, app):
+        self.app = app
+        self.views = []
+        self.state = {}
+        self.page = build_page()
+        self.t = tokens()
+        display = Gdk.Display.get_default()
+        mons = display.get_monitors()
+        for i in range(mons.get_n_items()):
+            self.add_window(mons.get_item(i))
+        mons.connect("items-changed", lambda *_: GLib.idle_add(self.restart))
+        threading.Thread(target=self.poll, daemon=True).start()
+        threading.Thread(target=self.hypr_events, daemon=True).start()
+
+    def restart(self):
+        # monitors changed: simplest is to start over
+        os.execv(__file__, [__file__])
+
+    def add_window(self, mon):
+        win = Gtk.Window(application=self.app)
+        # GTK paints its own dark window background under the (transparent) web view: clear it so the bar's
+        # translucent look (tabs.inactive_alpha) shows the wallpaper, not that grey
+        css = Gtk.CssProvider()
+        css.load_from_string("window { background: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "bar")
+        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        LayerShell.set_monitor(win, mon)
+        for e in (LayerShell.Edge.TOP, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, e, True)
+        LayerShell.auto_exclusive_zone_enable(win)
+        h = int(self.t.get("UI_BAR_HEIGHT", 28))
+        win.set_default_size(-1, h)
+
+        ucm = WebKit.UserContentManager()
+        ucm.register_script_message_handler("bar", None)
+        ucm.connect("script-message-received::bar", self.on_message)
+        view = WebKit.WebView(user_content_manager=ucm)
+        view.set_size_request(-1, h)
+        view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+        s = view.get_settings()
+        s.set_enable_developer_extras(bool(os.environ.get("BAR_DEBUG")))
+        view.connect("context-menu", lambda *_: True)  # our own right-click handling only
+        view.load_html(self.page, "file:///")
+        win.set_child(view)
+        win.present()
+        self.views.append(view)
+
+    # page → us
+    def on_message(self, _ucm, value):
+        try:
+            msg = json.loads(value.to_string())
+        except (json.JSONDecodeError, AttributeError):
+            return
+        if msg.get("ready"):
+            self.push(self.state)
+            return
+        c, x, y = msg.get("click"), msg.get("x", 6), msg.get("y", 32)
+        focus_settings = "; hyprctl dispatch 'hl.dsp.focus({window=\"class:^settings$\"})'"
+        cmds = {
+            "start": f"{HOME}/.local/bin/fav-menu --rightmost {max(x, 0)} {y}",  # hangs from the bar
+            "claude": f"{HOME}/.local/bin/ask-claude",
+            "claude-view": f"{UI}/apps/claude-session view",
+            "mic": f"{UI}/apps/voice-claude",
+            "terminal": "kitty",
+            "sidebar": f"{UI}/components/ui-sidebar toggle",
+            "volume": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+            "volume-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+",
+            "volume-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
+            "bluetooth": "settings --page bluetooth" + focus_settings,
+            "network": "settings --page network" + focus_settings,
+            "clock": "personal-calendar",
+            # the menu hangs under the button; at the screen edge it shifts left to fit (ui/apps/menu)
+            "power": f"{UI}/apps/power-menu {x} {y}",
+        }
+        if c == "sysbuild":
+            self.sysbuild_click(x, y)
+            return
+        if c == "workspace":
+            spawn(f"hyprctl dispatch 'hl.dsp.focus({{workspace={int(msg.get('id', 1))}}})'")
+        elif c in ("record", "record-pause"):
+            # run it, then push the real state even if it didn't change (the page guessed ahead: starting / paused)
+            action = "toggle" if c == "record" else "pause-toggle"
+            threading.Thread(target=self.record, args=(action,), daemon=True).start()
+        elif c in cmds:
+            spawn(cmds[c])
+        # quick feedback instead of waiting for the next poll
+        if c in ("volume", "volume-up", "volume-down", "sidebar", "mic"):
+            GLib.timeout_add(150, lambda: threading.Thread(target=self.poll_once, daemon=True).start() and False)
+
+    def sysbuild_click(self, x, y):
+        s = self.state.get("sysbuild") or {}
+        sb = f"{HOME}/.local/bin/sysbuild"
+        if s.get("mode") == "running":
+            spawn(f"kitty --title sysbuild -e {sb} job {s.get('job')} --wait")
+        elif s.get("mode") == "failed":
+            try:
+                with open(SYSBUILD_SEEN, "w") as f:
+                    f.write(s.get("job") or "")
+            except OSError:
+                pass
+            spawn(f"kitty --title sysbuild --hold -e {sb} job {s.get('job')}")
+        elif s.get("mode") == "available":
+            spawn(f"kitty --title sysbuild --hold -e {sb} changes")
+        elif s.get("mode") == "done" and s.get("apps"):
+            spawn(f"{sb} restart-apps")  # the needs (log out / restart) stay; the next click opens the power menu
+        elif s.get("mode") == "done" and s.get("needs"):
+            spawn(f"{UI}/apps/power-menu {x} {y}")
+        GLib.timeout_add(300, lambda: threading.Thread(target=self.poll_once, daemon=True).start() and False)
+
+    def record(self, action):
+        sh("obs-ctl", "record", action, timeout=60)
+        self.state.pop("record", None)
+        self.merge({"record": recording()})
+
+    # us → page
+    def push(self, part):
+        if not part:
+            return False
+        js = f"window.bar && window.bar.update({json.dumps(part)})"
+        for v in self.views:
+            v.evaluate_javascript(js, -1, None, None, None, None, None)
+        return False
+
+    def merge(self, part):
+        changed = {k: v for k, v in part.items() if v is not None and self.state.get(k) != v}
+        if changed:
+            self.state.update(changed)
+            GLib.idle_add(self.push, changed)
+
+    def poll_once(self, slow=True):
+        part = {"volume": volume(), "mic": mic(), "sidebar": sidebar(), "claude": claude(), "record": recording(),
+                "sysbuild": sysbuild()}
+        if slow:
+            part.update({"bluetooth": bluetooth(), "network": network(), "workspaces": workspaces()})
+        self.merge(part)
+
+    def sources(self):
+        """The files the page is built from: a change (ui-theme → ui-build rewrites bar.css, an icon edit) reloads it."""
+        files = [f"{UI}/build/bar.css", f"{HERE}/page.html", f"{HERE}/bar.js", f"{ICONS}/icons.css"]
+        files += [f"{ICONS}/{f}" for f in os.listdir(ICONS) if f.endswith(".svg")] if os.path.isdir(ICONS) else []
+        out = {}
+        for f in files:
+            try:
+                out[f] = os.path.getmtime(f)
+            except OSError:
+                pass
+        return out
+
+    def reload_page(self):
+        try:
+            self.page = build_page()
+        except OSError:
+            return False
+        for v in self.views:
+            v.load_html(self.page, "file:///")  # the page says "ready" again → full state is pushed
+        return False
+
+    def poll(self):
+        n = 0
+        seen = self.sources()
+        while True:
+            now = self.sources()
+            if now != seen:
+                seen = now
+                time.sleep(0.2)  # let the writer finish
+                GLib.idle_add(self.reload_page)
+            try:
+                self.poll_once(slow=(n % 3 == 0))
+            except Exception:  # one broken probe must not kill this thread (it also reloads the theme)
+                traceback.print_exc()
+            n += 1
+            time.sleep(1)
+
+    def hypr_events(self):
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        path = f"{RUNTIME}/hypr/{sig}/.socket2.sock"
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(path)
+                    buf = b""
+                    while chunk := s.recv(4096):
+                        buf += chunk
+                        *lines, buf = buf.split(b"\n")
+                        if any(l.split(b">>", 1)[0] in (b"workspace", b"workspacev2", b"createworkspace", b"destroyworkspace",
+                                                         b"focusedmon", b"openwindow", b"closewindow", b"movewindow") for l in lines):
+                            self.merge({"workspaces": workspaces()})
+            except Exception:  # socket gone, or a probe failed: reconnect rather than let the thread die
+                traceback.print_exc()
+            time.sleep(2)
+
+
+def single_instance():
+    """One bar: exit if another is alive; record our pid ($XDG_RUNTIME_DIR/bar.pid, also used by system-check)."""
+    pidfile = f"{RUNTIME}/bar.pid"
+    try:
+        pid = int(open(pidfile).read().strip())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            if "apps/bar/bar" in open(f"/proc/{pid}/cmdline").read():
+                raise SystemExit(0)
+    except (OSError, ValueError):
+        pass
+    open(pidfile, "w").write(str(os.getpid()))
+
+
+def main():
+    single_instance()
+    app = Gtk.Application(application_id="local.ui.bar", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    holder = {}
+    app.connect("activate", lambda a: holder.setdefault("bar", Bar(a)))
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

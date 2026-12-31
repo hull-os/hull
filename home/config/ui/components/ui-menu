@@ -1,0 +1,109 @@
+#!/usr/bin/env -S python3 -S
+"""ui-menu — drop-down list component (drawn by the always-running menu process, ui/apps/menu).
+
+    printf 'Label\\tvalue[\\tflags]\\n…' | ui-menu [--at X Y] [--anchor plus] [--placeholder TEXT]
+    ui-menu --favorites …     the list is ~/.config/favorites, read by the menu process (fast)
+
+Prints the chosen value (or the label if a line has no value); exit 1 if cancelled. flags (comma list):
+`disabled` (shown dimmed, can't be picked), `icon=/path.png`, `svg=NAME` (our animated icon
+design-system/icons/menu/NAME.svg; it plays while its row is highlighted). --at: monitor-local px of the menu's top-left;
+with --anchor plus, X Y is the bottom-left of a tab strip's + button and the menu grows out of it.
+Calling it while a menu is open closes that menu (toggle). Without the menu process it falls back to fuzzel.
+
+tier: show
+see: docs/ui-library.md → Components
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+SOCK = os.environ.get("UI_MENU_SOCK", f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/ui-menu.sock")
+
+
+def tokens():
+    v = {}
+    try:
+        for line in open(f"{HOME}/.config/ui/build/tokens.sh"):
+            k, _, val = line.strip().partition("=")
+            v[k] = val
+    except OSError:
+        pass
+    return v
+
+
+def main():
+    args = sys.argv[1:]
+    t = tokens()
+    x, y = 8, int(t.get("UI_BAR_HEIGHT", 28)) + 4
+    anchor, placeholder, source = None, "Search…", None
+    while args:
+        a = args.pop(0)
+        if a == "--at" and len(args) >= 2:
+            x, y = int(args.pop(0)), int(args.pop(0))
+        elif a == "--anchor" and args:
+            anchor = args.pop(0)
+        elif a == "--favorites":
+            source = "favorites"
+        elif a == "--placeholder" and args:
+            placeholder = args.pop(0)
+
+    items = []
+    for line in ([] if source else sys.stdin.read().splitlines()):
+        parts = line.split("\t")
+        if not parts[0]:
+            continue
+        it = {"label": parts[0], "value": parts[1] if len(parts) > 1 and parts[1] else parts[0]}
+        for f in (parts[2].split(",") if len(parts) > 2 else []):
+            if f == "disabled":
+                it["disabled"] = True
+            elif f.startswith("icon="):
+                it["icon"] = f[5:]
+            elif f.startswith("svg="):
+                it["svg"] = f[4:]
+        items.append(it)
+    if not items and not source:
+        sys.exit(1)
+
+    req = {"items": items, "source": source, "x": x, "y": y, "anchor": anchor, "placeholder": placeholder}
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCK)
+    except OSError:
+        if source == "favorites":
+            for line in open(f"{HOME}/.config/favorites").read().splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    name, rest = line.split("=", 1)
+                    items.append({"label": name.strip(), "value": rest.split("|")[0].strip()})
+        return fallback(items, x, y, placeholder, t)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            sys.exit(1)
+        buf += chunk
+    reply = json.loads(buf.split(b"\n", 1)[0])
+    if "value" not in reply:
+        sys.exit(1)
+    print(reply["value"])
+
+
+def fallback(items, x, y, placeholder, t):
+    """No menu process: fuzzel, as before (disabled lines are left out)."""
+    if subprocess.run(["pkill", "-x", "fuzzel"]).returncode == 0:
+        sys.exit(1)
+    items = [it for it in items if not it.get("disabled")]
+    r = subprocess.run(["fuzzel", "--dmenu", "--index", "--prompt=", f"--placeholder={placeholder}", "--anchor=top-left",
+                        f"--x-margin={x}", f"--y-margin={y}", f"--width={t.get('UI_MENU_WIDTH', 26)}", f"--lines={len(items)}"],
+                       input="\n".join(it["label"] for it in items), capture_output=True, text=True)
+    try:
+        print(items[int(r.stdout.strip())]["value"])
+    except (ValueError, IndexError):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

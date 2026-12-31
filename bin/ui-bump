@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# ui-bump — move every app to one commit of the shared library (@chris/ui), end to end: now `sysbuild bump`.
+#   ui-bump                  bump all apps to the latest pushed commit of ~/src/ui, then one build (sysbuild)
+#   ui-bump --sha abc1234    bump to a specific commit
+#   ui-bump --only browse,settings   only these apps (calendar harness settings browse)
+#   ui-bump --dry-run        show what would change, touch nothing
+#   ui-bump --tokens [--sha …]  the same for the theme package @chris/tokens (~/src/design-system: themes, colours)
+#
+# Pins package.json + the lockfile in each app, commits and pushes them, then asks the system service for one build:
+# it fixes the npm/pnpm hashes itself, checks, rolls back on failure, and the bar offers to restart the open apps.
+# (Before 2026-12-13 this script rebuilt the system itself; that is sysbuild's job now: docs/system-service.md.)
+# tier: apply
+# tier read: --dry-run
+# touches: network
+# see: docs/ui-library.md → Keeping the apps in step
+set -euo pipefail
+target=ui args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tokens) target=tokens ;;
+    --sha|--only) args+=("$1" "$2"); shift ;;
+    --dry-run) args+=("$1") ;;
+    --no-rebuild|--no-restart) echo "ui-bump: $1 is gone: builds go through sysbuild, and open apps restart only on your click" >&2; exit 2 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+exec "$HOME/.local/bin/sysbuild" bump "$target" "${args[@]}" --wait
